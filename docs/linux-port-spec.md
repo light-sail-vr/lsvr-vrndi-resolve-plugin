@@ -82,19 +82,29 @@ On NVIDIA hardware the pipeline is GPU-native through the existing CUDA module. 
 
 **Platform plumbing** (platform-prefixed files behind the existing seams; capability macros, not raw `__linux__`, at call sites)
 
-16. **Logging:** on Linux, `NDI_LOG` goes to `syslog(3)` with ident `NDIOutput`, readable live with `journalctl -f -t NDIOutput` over SSH. Add the same optional `NDI_OUTPUT_LOG_FILE` file sink Windows has. This replaces today's `printf` fallback, whose output goes nowhere when Resolve is launched from the desktop.
+16. **Logging:** on Linux, `NDI_LOG` goes to syslog (journald) tagged `NDIOutput`, readable live with `journalctl -f -t NDIOutput` over SSH. Add the same optional `NDI_OUTPUT_LOG_FILE` file sink Windows has. This replaces today's `printf` fallback, whose output goes nowhere when Resolve is launched from the desktop. *Amended by #73: the plugin does not call `openlog`/`syslog(3)`. glibc keeps one syslog ident per process, and `openlog("NDIOutput")` from the plugin re-tagged every later syslog line of Resolve itself as `NDIOutput` (verified on the box). Instead each message is its own RFC 3164 datagram on `/dev/log`, tagged `NDIOutput[pid]` (the format glibc's `syslog()` writes, so journald still derives the identifier and PID), and the process-wide syslog state stays Resolve's. The socket is non-blocking: a full journald queue drops the line rather than stall a render thread (`src/LinuxLog.h`).*
 17. **Timeline (Auto) + Timeline Color = Auto:** **macOS code stays untouched** (Matt, 2026-10-30). Linux gets its own implementation of the `TimelineClipWatcher.h` API in `src/LinuxTimelineWatch.cpp`, the way Windows has `WinTimelineWatch.cpp`. It ports the `posix_spawn`/pipe/reader-thread logic from the macOS `src/TimelineClipWatcher.cpp` rather than sharing it, and adds a `src/LinuxTimelineWatch.h` discovery seam:
     - Host executable from `/proc/self/exe`.
     - fuscript at `<resolve>/libs/Fusion/fuscript` (path to verify).
     - Python fallback is `/usr/bin/python3`, which is real on Linux, with `RESOLVE_SCRIPT_API`/`RESOLVE_SCRIPT_LIB` set for the child.
     - Extend `NDI_TIMELINE_WATCH` to Linux.
-18. **Browse buttons:** `src/LinuxFileDialog.cpp` behind the existing `native_open_file_dialog` contract (UTF-8 in/out; cancel or failure returns false with the buffer untouched).
-    - Mechanism: spawn **`zenity --file-selection`**, falling back to **`kdialog --getopenfilename`**. If neither exists, the button soft-fails with a Stream Status message naming the package to install.
-    - Linking against Resolve's Qt was rejected: ABI coupling to the host's private Qt is the clash decision 6 exists to avoid.
-    - The xdg-desktop-portal D-Bus route was rejected as far heavier for the same result. Both helpers speak to the portal themselves under Wayland.
-    - Unit tests cover argv construction and output parsing.
-    - Extend `NDI_HAS_BROWSE_DIALOGS` to Linux.
-19. **BRAW Camera Metadata:** add a Linux branch to `src/BRAWImmersiveReader.cpp`. The Linux BRAW SDK uses the same C++ (non-COM-IDL) header as macOS. Vendor the Linux dispatch shim under `third_party/braw/Linux/` and bind Resolve's own `libBlackmagicRawAPI.so`, located from `/proc/self/exe` (path to verify), so nothing Blackmagic is bundled. Introduce an `NDI_HAS_BRAW_READER` capability macro to replace the raw `__APPLE__ || _WIN32` checks in `BRAWImmersiveReader.h` and `NDIOutputPlugin.cpp`, per the CLAUDE.md platform-isolation rule.
+18. **Browse buttons:** `src/LinuxFileDialog.cpp` behind the existing `native_open_file_dialog` contract (UTF-8 in/out; cancel or failure returns false with the buffer untouched), and `NDI_HAS_BROWSE_DIALOGS` extended to Linux. *(Revised by #76.)*
+    - **Mechanism:** spawn **`zenity --file-selection`**, falling back to **`kdialog --getopenfilename`** only when zenity isn't installed. If neither exists, the button soft-fails with a Stream Status message naming the package to install. Both helpers speak to xdg-desktop-portal themselves under Wayland. The xdg-desktop-portal D-Bus route from the plugin itself was rejected as far heavier for the same result.
+    - **No link to Resolve's Qt:** linking against it, or building any Qt UI in the plugin, was rejected. ABI coupling to the host's private Qt is the clash decision 6 exists to avoid.
+    - **One deliberate runtime ABI dependency on Resolve's Qt5, accepted by Matt (2026-11-01):** a helper process gives the plugin no nested event loop, and Tier 2 showed that waiting for it on Resolve's main thread freezes Resolve until GNOME marks it "not responding" (LEARNINGS, 2026-11-01). While the helper runs, the plugin therefore calls Resolve's own `QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents)` every 30 ms. It looks the function up at runtime by its Qt 5.15 mangled name (`dlsym(RTLD_DEFAULT)`, plus `QCoreApplication::self`), with no link-time or header dependency (`src/LinuxHostEvents.h`). It is fail-safe: if the symbol is missing, no `QCoreApplication` exists, or the call is off the main thread, the plugin falls back to the plain blocking wait, which freezes the UI but works. A Resolve that changes the symbol's ABI without renaming it would break this; Qt keeps that ABI stable within a major version.
+    - **Re-entrancy caveat and mitigation:** user input stays queued, but timers, expose events and the window manager's close event run inside the plugin's `instanceChanged`. So Resolve's quit flow or a nested `exec()` can destroy the instance waiting in the dialog, and the clicks held back replay once the action returns. The mitigations, all in `src/LinuxBrowseGuard.h` and gated on `NDI_BROWSE_REENTRANT` so macOS and Windows are unchanged:
+        - After each dialog the plugin re-validates the instance against a live-instance registry (pointer + generation) and writes nothing back if the instance has gone.
+        - The helper is closed if the `QCoreApplication` goes away, the plugin unloads, or Resolve exits.
+        - One dialog at a time, behind an atomic RAII gate.
+        - A Browse within 300 ms of the previous dialog's action is ignored as a replayed click.
+    - **Verification status:** unit tests cover the argv, the output parsing, the fallback, the pump's guards and the re-entrancy guards. The dialog is verified on X11 with zenity only; Wayland and kdialog are untested. The pump awaits Tier 2 round 2.
+19. **BRAW Camera Metadata** (*amended by #77*): add a Linux branch to `src/BRAWImmersiveReader.cpp`, with the BRAW runtime bound from Resolve's own copy so nothing Blackmagic is bundled.
+    - **Header:** per-platform. The macOS header is CoreFoundation-typed (`CFStringRef` strings), so Linux can't share it, and the Linux SDK isn't available to vendor. `third_party/braw/Linux/BlackmagicRawAPI.h` is derived from the Boost-licensed macOS 5.1 header, with the CoreFoundation includes replaced by `LinuxCOM.h` and `CFStringRef` changed to `const char*`; notices intact.
+    - **COM base:** Blackmagic's `LinuxCOM.h`, vendored verbatim beside it (the DeckLink-SDK copy, Boost licence).
+    - **Dispatch:** the plugin's own `dlopen`/`dlsym` dispatch in `src/LinuxBRAWRuntime.h/.cpp`, not an SDK shim. It derives the library path from `/proc/self/exe` (`<exe dir>/../libs`), falls back to a default-location Resolve, and reports each path's `dlerror`; a missing runtime soft-fails to passthrough with a Stream Status message.
+    - **Verified path:** inside Resolve `/proc/self/exe` is `/opt/resolve/bin/resolve`, so the plugin binds `/opt/resolve/libs/libBlackmagicRawAPI.so`.
+    - Provenance and what has been checked against the real library are in `third_party/braw/Linux/README.md`.
+    - Introduce an `NDI_HAS_BRAW_READER` capability macro to replace the raw `__APPLE__ || _WIN32` checks in `BRAWImmersiveReader.h` and `NDIOutputPlugin.cpp`, per the CLAUDE.md platform-isolation rule.
 20. **Paths:** OFX hands the plugin UTF-8 and Linux file APIs are UTF-8, so `PlatformPaths.h` stays a passthrough. Add a test for a non-ASCII STMap path anyway.
 
 **Packaging & release**
@@ -104,21 +114,21 @@ On NVIDIA hardware the pipeline is GPU-native through the existing CUDA module. 
     - `install.sh` checks for root and replaces any existing bundle in `/usr/OFX/Plugins/`.
     - It checks for `avahi-daemon` and for an NVIDIA driver (informational only).
     - It prints the Resolve-restart and cache-reset hints.
-    - Plus `SHA256SUMS.txt`. No .deb/.rpm, and no signing for v1.
+    - Plus `SHA256SUMS-Linux.txt`. No .deb/.rpm, and no signing for v1. (*amended by #78, was `SHA256SUMS.txt`: the macOS checksums file already has that name in the same `dist/v<V>/` folder and on the same GitHub release, so a Linux file of that name would overwrite it; Windows uses `SHA256SUMS-Windows.txt` for the same reason.*)
 22. **`scripts/package_linux_release.sh`** builds inside the Rocky 8 container with the real SDK and refuses to package a stub. `scripts/publish_github_release.sh` attaches the Linux artifacts. `docs/RELEASING.md` gains a Linux hand-off that is **SSH-driven from the Mac session**: build, install and logs over SSH; Matt restarts Resolve and starts playback at the box.
 
 ## Testing Decisions
 
 - **No new seams beyond the platform-prefixed ones above.** The GPU seam is the existing GPU-module contract, unchanged. The CUDA module's byte-identity test is the oracle on Linux, as on Windows.
 - **Tier 0 (Linux)** is a CMake build plus `ctest` under GCC. CI runs it on every push: the portable suite, the Linux watcher and dialog seam tests, and an ELF-hygiene test. The ELF-hygiene test is the Linux counterpart of `test_plugin_delayload`. It asserts:
-  - `NEEDED` libraries are only `libndi.so.6` plus glibc/libm/libdl/libpthread/librt (no `libstdc++`, no `libz`, no `libcudart`)
+  - `NEEDED` libraries are only glibc/libm/libdl/libpthread/librt (no `libstdc++`, no `libz`, no `libcudart`, and since #73 no `libndi.so.6`, which decision 8 `dlopen`s)
   - no `GLIBC_` symbol version above 2.28
-  - `RUNPATH` is `$ORIGIN`
+  - no `RUNPATH` or `RPATH` (*amended by #73: `$ORIGIN` was only there for the link-time `libndi`*)
   - only the two OFX entry points are exported
 
-  It also `dlopen`s the bundle in a Rocky 8 container and in an Ubuntu container, and calls `OfxGetNumberOfPlugins`.
+  It also `dlopen`s the `.ofx` alone (no `libndi.so.6` beside it) in a Rocky 8 container and in an Ubuntu container, and calls `OfxGetNumberOfPlugins`.
 - **Tiers 1–2 (Linux)** run on the Ubuntu box, driven over SSH from the Mac:
-  1. rsync, build, then `sudo` install to `/usr/OFX/Plugins`.
+  1. rsync, build, then install to `/usr/OFX/Plugins` (`scripts/linux_remote.sh`; `matt` owns the directory on the test box, so no `sudo`).
   2. Matt fully restarts Resolve and starts playback at the box.
   3. The stream is verified from a **second machine** (Mac NDI Video Monitor / Studio Monitor), so avahi/firewall behaviour is part of the test.
   4. `ndi_verify` and the patch and resolution charts run unchanged.
@@ -144,7 +154,8 @@ On NVIDIA hardware the pipeline is GPU-native through the existing CUDA module. 
 - `libBlackmagicRawAPI.so` path.
 - Whether `/usr/OFX/Plugins` is the only scan path.
 - The CUDA OFX property behaviour.
-- Whether `libndi` hard-requires a running avahi-daemon or only degrades discovery.
+
+**Answered by #73** (docs/2026-10-30-linux-host-probes.md §5): `libndi` does **not** need a running `avahi-daemon` to load or send. With the daemon stopped, `NDIlib_initialize` and `send_create` both succeed and the stream reaches a receiver that already has the address, but `libndi` advertises only through the daemon (it has no mDNS responder of its own), so the source is never discoverable. The daemon is therefore required for discovery, and its absence is invisible from inside the plugin, which is why `install.sh` (#78) checks for it (decision 10). Never stop the daemon while Resolve runs: Resolve's own control-panel discovery segfaults.
 
 **Estimate:** about 2–3.5 focused weeks to the first Linux release at full parity. That is less than Windows (2.5–4.5 weeks without parity) because the CUDA module, the POSIX watcher code, the test strategy and the release model already exist. The hardware already exists.
 

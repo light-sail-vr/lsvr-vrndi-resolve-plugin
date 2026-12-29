@@ -80,6 +80,8 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Architectures (spec decision 8): Pascal + Turing + Ampere as real targets
 # plus Ampere PTX so newer GPUs (Ada, Hopper, ...) JIT forward. Must be set
 # before enable_language(CUDA).
+# ON for Windows and Linux (Linux since ticket #74 verified the path on
+# hardware); a CUDA build declares CUDA rendering to Resolve.
 option(NDI_ENABLE_CUDA "Build the CUDA GPU-native pipeline" ON)
 if(NDI_ENABLE_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -177,8 +179,9 @@ elseif(NDI_PLATFORM_LINUX)
         set(NDI_INCLUDE_DIR "${NDI_SDK_PATH}/include")
         set(NDI_USING_STUB FALSE)
         # The SDK ships libndi.so.6 as a symlink chain; bundle the real file
-        # under its SONAME, beside the .ofx (RUNPATH $ORIGIN finds it there),
-        # with the SDK's licenses file (spec decisions 8 and 11).
+        # under its SONAME, beside the .ofx, where the plugin dlopens it
+        # (src/LinuxNDIRuntime.h), with the SDK's licenses file (spec
+        # decisions 8 and 11). Nothing links it.
         file(REAL_PATH "${NDI_SDK_LIB}" NDI_RUNTIME_FILE)
         file(GLOB NDI_LICENSE_FILES "${NDI_SDK_PATH}/licenses/*.txt")
         if(NOT NDI_LICENSE_FILES)
@@ -186,11 +189,6 @@ elseif(NDI_PLATFORM_LINUX)
                 "NDI SDK at ${NDI_SDK_PATH} has no licenses/*.txt; the NDI "
                 "redistribution terms require shipping it beside libndi.so.6.")
         endif()
-        add_library(ndi_runtime SHARED IMPORTED)
-        set_target_properties(ndi_runtime PROPERTIES
-            IMPORTED_LOCATION "${NDI_SDK_LIB}"
-            IMPORTED_SONAME "libndi.so.6")
-        set(NDI_LINK_LIB ndi_runtime)
     else()
         message(STATUS "NDI: SDK for Linux not found at ${NDI_SDK_PATH} - "
                        "linking against a stub libndi.so.6 (CI mode)")
@@ -198,11 +196,12 @@ elseif(NDI_PLATFORM_LINUX)
         set(NDI_USING_STUB TRUE)
 
         # Same export list as the Windows stub, as a shared object with the
-        # real SONAME (libndi.so.6) so the plugin's NEEDED entry matches a
-        # real SDK build. Every stub returns 0: a stub-linked plugin that
-        # somehow reaches Resolve sees NDIlib_initialize() == false and runs
-        # as a pass-through, never calls into garbage. The marker symbol lets
-        # packaging refuse a stub (`nm -D libndi.so.6 | grep ndioutput_stub`).
+        # real SONAME (libndi.so.6), staged beside the .ofx like the real
+        # runtime. Nothing links it; every stub returns 0, so a stub bundle
+        # that somehow reaches Resolve gets NULL from NDIlib_v5_load() and
+        # runs as a pass-through with a Stream Status message, never calls
+        # into garbage. The marker symbol lets packaging refuse a stub
+        # (`nm -D libndi.so.6 | grep ndioutput_stub`).
         ndi_def_exports("${NDI_DEF_FILE}" NDI_EXPORT_NAMES)
         set(NDI_STUB_SOURCE
             "// Generated from Processing.NDI.Lib.x64.def - do not edit.\n"
@@ -251,7 +250,7 @@ if(NDI_PLATFORM_LINUX)
 endif()
 set(NDI_CUDA_EXACT_MATH "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
 
-# --- BRAW immersive-metadata reader (ticket #26; Windows only so far) -------
+# --- BRAW immersive-metadata reader (tickets #26 Windows, #77 Linux) -------
 # The Camera Metadata projection's SDK-facing half. The Windows Blackmagic
 # RAW SDK ships no C++ header — it is generated from the vendored IDL
 # (third_party/braw/Win/, Boost-style license, same provenance as the macOS
@@ -262,8 +261,7 @@ set(NDI_CUDA_EXACT_MATH "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
 # Nothing Blackmagic is linked or bundled: the dispatch shim (compiled into
 # BRAWImmersiveReader.cpp) resolves BlackmagicRawAPI.dll at runtime —
 # exe-relative, so inside Resolve it binds Resolve's own shipped copy.
-# Linux: ticket #77 (until then the capability is compiled out and the
-# Camera Metadata projection soft-fails with a Stream Status message).
+# Linux (ticket #77): see the elseif branch below.
 if(WIN32)
     set(NDI_BRAW_GEN_DIR "${CMAKE_BINARY_DIR}/braw_gen")
     file(MAKE_DIRECTORY "${NDI_BRAW_GEN_DIR}")
@@ -279,18 +277,49 @@ if(WIN32)
     # oleaut32: BSTR/VARIANT plumbing the Windows BRAW API speaks; ole32: the
     # CoInitializeEx courtesy call. System DLLs, no loader-trap concern.
     target_link_libraries(braw_reader PUBLIC oleaut32 ole32)
+elseif(NDI_PLATFORM_LINUX)
+    # The Linux SDK header (third_party/braw/Linux/, Boost-style license)
+    # speaks plain C++ with UTF-8 strings, so nothing is generated. The
+    # runtime is bound through the plugin's own dlopen seam
+    # (src/LinuxBRAWRuntime.h): Resolve's libBlackmagicRawAPI.so, located
+    # from /proc/self/exe; nothing Blackmagic is linked or bundled, and
+    # test_plugin_elf keeps it out of NEEDED. PIC + hidden visibility: it is
+    # linked into the .ofx under the same ELF hygiene as the plugin.
+    # NDI_HAS_BRAW_READER (PUBLIC) gates the call sites of everything that
+    # links it (spec decision 19).
+    find_package(Threads REQUIRED)
+    add_library(braw_reader STATIC
+        src/BRAWImmersiveReader.cpp
+        src/LinuxBRAWRuntime.cpp)
+    set_target_properties(braw_reader PROPERTIES
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    target_include_directories(braw_reader PRIVATE
+        third_party/braw/Linux
+        src)
+    target_compile_definitions(braw_reader PUBLIC NDI_HAS_BRAW_READER)
+    target_link_libraries(braw_reader PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
 
 # --- The plugin --------------------------------------------------------------
 # Windows adds its Browse-dialog (#24) and Timeline (Auto) watcher (#25)
-# implementations. Linux has neither yet (tickets #76, #75): their capability
-# macros stay undefined there, so the plugin compiles them out and the
-# features soft-fail.
+# implementations; Linux its Timeline (Auto) watcher (#75) and its Browse
+# dialog (#76, NDI_LINUX_FILE_DIALOG below).
 set(NDI_PLUGIN_SOURCES src/NDIOutputPlugin.cpp)
 if(WIN32)
     list(APPEND NDI_PLUGIN_SOURCES
         src/WinFileDialog.cpp
         src/WinTimelineWatch.cpp)
+elseif(NDI_PLATFORM_LINUX)
+    # libndi.so.6 is dlopened from the bundle, never linked (spec decision 8,
+    # amended by #71: libndi NEEDs the Avahi client libraries, and a
+    # link-time import would hide the plugin on machines without them).
+    list(APPEND NDI_PLUGIN_SOURCES src/LinuxNDIRuntime.cpp)
+    # Browse buttons spawn zenity, else kdialog (spec decision 18).
+    list(APPEND NDI_PLUGIN_SOURCES src/LinuxFileDialog.cpp)
+    # Timeline (Auto) + Timeline Color = Auto (#75; NDI_TIMELINE_WATCH).
+    list(APPEND NDI_PLUGIN_SOURCES src/LinuxTimelineWatch.cpp)
 endif()
 add_library(NDIOutput SHARED ${NDI_PLUGIN_SOURCES})
 set_target_properties(NDIOutput PROPERTIES
@@ -302,6 +331,11 @@ if(NDI_ENABLE_CUDA)
     # NDI_HAS_CUDA gates the plugin's GPU-native seam (NDIOutputPlugin.cpp);
     # without it the same source builds the CPU-only plugin.
     target_compile_definitions(NDIOutput PRIVATE NDI_HAS_CUDA)
+    if(NDI_PLATFORM_LINUX)
+        # Stream Status names why a render took the CPU path (ticket #74,
+        # src/LinuxGpuPath.h). Linux only: Windows behaviour is unchanged.
+        target_compile_definitions(NDIOutput PRIVATE NDI_GPU_PATH_STATUS)
+    endif()
     target_compile_options(NDIOutput PRIVATE ${NDI_CUDA_EXACT_MATH})
     # cudart must link STATICALLY: a cudart64_*.dll staged beside the plugin
     # would hit the same loader trap as z.dll (Windows never searches the
@@ -323,6 +357,14 @@ target_include_directories(NDIOutput PRIVATE
     src
     "${NDI_INCLUDE_DIR}")
 target_link_libraries(NDIOutput PRIVATE ZLIB::ZLIB)
+if(NDI_PLATFORM_LINUX)
+    # Gates the plugin's NDI call sites onto the dlopened API table.
+    target_compile_definitions(NDIOutput PRIVATE NDI_RUNTIME_DLOPEN)
+    # The browse buttons' zenity/kdialog picker (src/LinuxFileDialog.h).
+    target_compile_definitions(NDIOutput PRIVATE NDI_LINUX_FILE_DIALOG)
+    # The BRAW immersive-metadata reader (ticket #77; braw_reader above).
+    target_link_libraries(NDIOutput PRIVATE braw_reader)
+endif()
 if(WIN32)
     # ole32 + shell32 + user32: the browse buttons' IFileOpenDialog and its
     # GUI-thread guard (ticket #24, src/WinFileDialog.cpp). advapi32: the
@@ -333,10 +375,12 @@ if(WIN32)
     target_link_libraries(NDIOutput PRIVATE braw_reader)
 endif()
 
-if(NDI_USING_STUB)
-    target_link_libraries(NDIOutput PRIVATE ndi_stub)
-else()
-    target_link_libraries(NDIOutput PRIVATE "${NDI_LINK_LIB}")
+if(WIN32)
+    if(NDI_USING_STUB)
+        target_link_libraries(NDIOutput PRIVATE ndi_stub)
+    else()
+        target_link_libraries(NDIOutput PRIVATE "${NDI_LINK_LIB}")
+    endif()
 endif()
 
 if(WIN32)
@@ -363,9 +407,8 @@ elseif(NDI_PLATFORM_LINUX)
     #    NEEDED (the host's may be older or newer than ours)
     #  - --no-undefined / -z defs: an unresolved symbol fails the link, not
     #    the dlopen inside Resolve (where the plugin would just vanish)
-    #  - RUNPATH=$ORIGIN (new dtags): the bundled libndi.so.6 beside the .ofx
-    #    resolves without LD_LIBRARY_PATH. BUILD_WITH_INSTALL_RPATH keeps the
-    #    build tree's binary identical (no build-dir RPATH leaks in).
+    #  - no RUNPATH: NEEDED is glibc only (libndi.so.6 is dlopened by full
+    #    path), so the loader never searches beside the plugin
     #  - --as-needed: NEEDED lists only libraries actually referenced
     # test_plugin_elf proves each one on every build.
     find_package(Threads REQUIRED)
@@ -376,8 +419,6 @@ elseif(NDI_PLATFORM_LINUX)
         CXX_VISIBILITY_PRESET hidden
         CUDA_VISIBILITY_PRESET hidden
         VISIBILITY_INLINES_HIDDEN ON
-        BUILD_WITH_INSTALL_RPATH ON
-        INSTALL_RPATH "\$ORIGIN"
         LINK_DEPENDS "${NDI_EXPORT_MAP}")
     target_link_options(NDIOutput PRIVATE
         -static-libstdc++
@@ -385,7 +426,6 @@ elseif(NDI_PLATFORM_LINUX)
         "-Wl,--version-script=${NDI_EXPORT_MAP}"
         -Wl,--no-undefined
         -Wl,-z,defs
-        -Wl,--enable-new-dtags
         -Wl,--as-needed)
 endif()
 
@@ -401,6 +441,11 @@ set(NDI_PORTABLE_TESTS
     test_stereo_pair
     test_platform_paths
     test_ndi_loader
+    test_linux_ndi_runtime
+    test_linux_gpu_path
+    test_linux_file_dialog
+    test_linux_timeline_watch
+    test_linux_braw_runtime
     test_stmap
     test_brawmap)
 if(WIN32)
@@ -409,6 +454,10 @@ if(WIN32)
         test_braw_reader
         test_win_file_dialog
         test_timeline_watch)
+elseif(NDI_PLATFORM_LINUX)
+    # The BRAW reader against the real runtime (#77): skips the real-clip
+    # chain without NDI_TEST_BRAW_CLIP; soft-fails cleanly without a runtime.
+    list(APPEND NDI_PORTABLE_TESTS test_braw_reader)
 endif()
 foreach(_t IN LISTS NDI_PORTABLE_TESTS)
     add_executable(${_t} tests/${_t}.cpp)
@@ -419,9 +468,14 @@ foreach(_t IN LISTS NDI_PORTABLE_TESTS)
 endforeach()
 target_link_libraries(test_stmap PRIVATE ZLIB::ZLIB)
 target_link_libraries(test_brawmap PRIVATE ZLIB::ZLIB)
+# The OffLatch race test starts threads (glibc 2.28 needs -pthread).
+find_package(Threads REQUIRED)
+target_link_libraries(test_linux_ndi_runtime PRIVATE Threads::Threads)
 if(WIN32)
     target_link_libraries(test_braw_reader PRIVATE braw_reader ZLIB::ZLIB)
     target_link_libraries(test_timeline_watch PRIVATE advapi32)  # registry discovery
+elseif(NDI_PLATFORM_LINUX)
+    target_link_libraries(test_braw_reader PRIVATE braw_reader ZLIB::ZLIB)
 endif()
 
 # The export-list parser both NDI stubs are generated from (CMake script).
@@ -449,6 +503,18 @@ if(NDI_ENABLE_CUDA)
     target_link_libraries(test_cuda_downscale PRIVATE ZLIB::ZLIB)
     add_test(NAME test_cuda_downscale COMMAND test_cuda_downscale)
     set_tests_properties(test_cuda_downscale PROPERTIES WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(NDI_PLATFORM_LINUX)
+        # The plugin's own CUDA runtime unable to reach the GPU (#74 review;
+        # src/LinuxGpuPath.h): hides the devices with CUDA_VISIBLE_DEVICES,
+        # so it is meaningful on the box and passes without a GPU too.
+        add_executable(test_cuda_runtime_unavailable
+            tests/test_cuda_runtime_unavailable.cpp
+            src/CudaGPUAcceleration.cu)
+        target_include_directories(test_cuda_runtime_unavailable PRIVATE src)
+        target_compile_options(test_cuda_runtime_unavailable PRIVATE ${NDI_CUDA_EXACT_MATH})
+        set_target_properties(test_cuda_runtime_unavailable PROPERTIES CUDA_RUNTIME_LIBRARY Static)
+        add_test(NAME test_cuda_runtime_unavailable COMMAND test_cuda_runtime_unavailable)
+    endif()
 endif()
 
 if(WIN32)
@@ -463,8 +529,9 @@ if(WIN32)
     add_test(NAME test_plugin_delayload
              COMMAND test_plugin_delayload "$<TARGET_FILE:NDIOutput>")
 elseif(NDI_PLATFORM_LINUX)
-    # ELF-hygiene smoke test (the Linux counterpart): NEEDED allowlist, glibc
-    # ceiling, RUNPATH, export allowlist, and an isolated dlopen. Linked with a
+    # ELF-hygiene smoke test (the Linux counterpart): NEEDED allowlist (no
+    # libndi), glibc ceiling, no RUNPATH, export allowlist, and a dlopen with
+    # no libndi.so.6 beside the plugin. Linked with a
     # static C++ runtime itself, so CI can run the Rocky-built binary in the
     # Ubuntu load-check container too.
     add_executable(test_plugin_elf tests/test_plugin_elf.cpp)
@@ -472,7 +539,35 @@ elseif(NDI_PLATFORM_LINUX)
     target_link_libraries(test_plugin_elf PRIVATE ${CMAKE_DL_LIBS})
     target_link_options(test_plugin_elf PRIVATE -static-libstdc++ -static-libgcc)
     add_test(NAME test_plugin_elf
-             COMMAND test_plugin_elf "$<TARGET_FILE:NDIOutput>" "${NDI_RUNTIME_FILE}")
+             COMMAND test_plugin_elf "$<TARGET_FILE:NDIOutput>")
+    # The log sink's per-message syslog tag (ticket #73; src/LinuxLog.h).
+    add_executable(test_linux_log tests/test_linux_log.cpp)
+    target_include_directories(test_linux_log PRIVATE src)
+    add_test(NAME test_linux_log COMMAND test_linux_log)
+    # The browse dialog's real spawn against fake zenity/kdialog scripts
+    # (ticket #76; src/LinuxFileDialog.cpp). No GUI.
+    add_executable(test_linux_file_dialog_spawn
+        tests/test_linux_file_dialog_spawn.cpp
+        src/LinuxFileDialog.cpp)
+    target_include_directories(test_linux_file_dialog_spawn PRIVATE src)
+    # dlsym (the pump); threads (the close-from-another-thread test).
+    target_link_libraries(test_linux_file_dialog_spawn PRIVATE ${CMAKE_DL_LIBS} Threads::Threads)
+    add_test(NAME test_linux_file_dialog_spawn COMMAND test_linux_file_dialog_spawn)
+    # The Timeline (Auto) watcher's posix_spawn seam (ticket #75;
+    # src/LinuxTimelineSpawn.h): pipe, descriptor closing, signal reset.
+    add_executable(test_linux_timeline_spawn tests/test_linux_timeline_spawn.cpp)
+    target_include_directories(test_linux_timeline_spawn PRIVATE src)
+    target_link_libraries(test_linux_timeline_spawn PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_test(NAME test_linux_timeline_spawn COMMAND test_linux_timeline_spawn)
+    # scripts/linux_remote.sh's cache-reset guard (ticket #73), run locally.
+    add_test(NAME test_linux_remote
+             COMMAND bash "${CMAKE_SOURCE_DIR}/tests/test_linux_remote.sh")
+    # installer/linux/install.sh + uninstall.sh against fake roots (ticket #78).
+    add_test(NAME test_linux_installer
+             COMMAND bash "${CMAKE_SOURCE_DIR}/tests/test_linux_installer.sh")
+    # scripts/package_linux_release.sh's stub, SDK-age and ELF guards (#78).
+    add_test(NAME test_package_linux_release
+             COMMAND bash "${CMAKE_SOURCE_DIR}/tests/test_package_linux_release.sh")
 endif()
 
 # --- Install: the OFX bundle tree --------------------------------------------
@@ -510,11 +605,11 @@ if(WIN32)
             DESTINATION "${NDI_BUNDLE_BIN_DIR}")
     endif()
 elseif(NDI_PLATFORM_LINUX)
-    # libndi.so.6 is a load-time dependency on Linux (no delay-load), so the
-    # bundle always carries one: the real runtime plus its licenses file, or —
-    # stub builds only — the stub, so the staged tree still dlopens for the
-    # CI load check. A stub tree loads but never streams; its artifacts are
-    # named -STUB (BUILD.md, Linux section).
+    # The plugin dlopens libndi.so.6 from beside itself, so the bundle always
+    # carries one: the real runtime plus its licenses file, or - stub builds
+    # only - the stub, so the staged tree has the shipping layout. A stub
+    # tree loads but never streams; its artifacts are named -STUB (BUILD.md,
+    # Linux section).
     install(FILES "${NDI_RUNTIME_FILE}"
             DESTINATION "${NDI_BUNDLE_BIN_DIR}"
             RENAME "libndi.so.6")

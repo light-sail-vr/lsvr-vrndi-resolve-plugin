@@ -260,11 +260,11 @@ Same rule as macOS: any Windows build change updates this section in the same PR
 
 ---
 
-## Linux — STATUS: CMake build + compile-only CI (#72); first stream (#73), CUDA on hardware (#74), Timeline (Auto) (#75), Browse (#76), BRAW (#77) and packaging (#78) still to come
+## Linux — STATUS: CMake build + compile-only CI (#72), first stream on the CPU path + SSH dev loop (#73), release tarball + `install.sh` (#78), CUDA GPU-native path on hardware (#74: 1080p24 verified on the box, 8K stereo pending), Timeline (Auto) + Timeline Color = Auto (#75), Browse buttons (#76) and Camera Metadata (BRAW) projection (#77); Tier 2 in Resolve still pending for #75–#77
 
 Plan and decisions: [docs/linux-port-spec.md](docs/linux-port-spec.md); work items: GitHub issues labelled `linux`. Findings go to [LEARNINGS.md](LEARNINGS.md). The same `CMakeLists.txt` drives Windows and Linux; the Makefile stays the macOS harness.
 
-**Not yet on Linux:** Browse buttons, Timeline (Auto) and BRAW Camera Metadata. Their capability macros (`NDI_HAS_BROWSE_DIALOGS`, `NDI_TIMELINE_WATCH`, the BRAW reader) are not defined on Linux, so the plugin compiles them out: Browse buttons are absent, Timeline (Auto) and Camera Metadata fall back to passthrough with a Stream Status message, and Manual Path works. Tickets #75–#77 add them.
+**Feature parity:** every platform feature is built on Linux: Browse buttons (`NDI_HAS_BROWSE_DIALOGS`, #76), Timeline (Auto) + Timeline Color = Auto (`NDI_TIMELINE_WATCH`, #75) and Camera Metadata (BRAW) projection (`NDI_HAS_BRAW_READER`, #77); see their sections below. What's still open is box verification (Tier 2 in Resolve, #74's 8K stereo round), not code.
 
 ### Prerequisites
 
@@ -272,8 +272,8 @@ Release binaries are built **inside a Rocky Linux 8 container** (spec decision 5
 
 - **Docker** (or Podman) and the image `nvidia/cuda:12.9.1-devel-rockylinux8` (CUDA 12.9, pinned like Windows; the image also exists for arm64, which is how an Apple-silicon Mac builds it).
 - Inside the container, [scripts/linux_build_deps.sh](scripts/linux_build_deps.sh) installs the rest: **gcc-toolset-13** (GCC 13 with a static `libstdc++.a`), **CMake 3.26** (≥ 3.24 is required, for static zlib), and **zlib-static** (from PowerTools). CI runs the same script.
-- **NDI SDK for Linux** (Standard, royalty-free — **not** NDI Advanced). Unpack it anywhere and point `NDI_SDK_PATH` at the `NDI SDK for Linux` folder (default: `$HOME/NDI SDK for Linux`, or the `NDI_SDK_PATH` environment variable). The build links `lib/x86_64-linux-gnu/libndi.so.6` and bundles it with `licenses/*.txt`. Without it the build links a **stub** (below).
-- `-DNDI_ENABLE_CUDA=OFF` builds the CPU-only plugin without nvcc (works in plain `rockylinux:8`).
+- **NDI SDK for Linux** (Standard, royalty-free — **not** NDI Advanced). Unpack it anywhere and point `NDI_SDK_PATH` at the `NDI SDK for Linux` folder (default: `$HOME/NDI SDK for Linux`, or the `NDI_SDK_PATH` environment variable). The build compiles against its headers and bundles `lib/x86_64-linux-gnu/libndi.so.6` with `licenses/*.txt`; it does **not** link it (below). Without the SDK the build bundles a **stub** instead (below).
+- **CUDA is on by default** (since #74, as on Windows), so configure needs nvcc: use the CUDA image. `-DNDI_ENABLE_CUDA=OFF` builds the CPU-only plugin without nvcc (works in plain `rockylinux:8`); it doesn't declare CUDA rendering to Resolve, so every frame takes the CPU path.
 
 ### Build (Tier 0), in the container
 
@@ -288,7 +288,7 @@ Then, inside the container:
 ```bash
 bash scripts/linux_build_deps.sh
 source /opt/rh/gcc-toolset-13/enable
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # add -DNDI_SDK_PATH=... for the real SDK
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # add -DNDI_SDK_PATH=... for the real SDK, -DNDI_ENABLE_CUDA=OFF for CPU-only
 cmake --build build --parallel "$(nproc)"
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix stage
@@ -296,25 +296,41 @@ cmake --install build --prefix stage
 
 Use `build/` as the build directory: `test_cube_lut` and `test_stmap` write scratch files to `<repo>/build/` (LEARNINGS 2026-10-30). To mount the SDK, add `-v "/path/to/NDI SDK for Linux":/ndi` to `docker run` and pass `-DNDI_SDK_PATH=/ndi`. Running `docker commit` after `linux_build_deps.sh` saves a few minutes per session.
 
-`ctest` runs the portable unit suite under GCC: the `make test` tests minus the macOS watcher, `test_platform_paths` with a non-ASCII Linux STMap path case, and `test_ndi_def_exports`, which tests the export-list parser behind both NDI stubs. With CUDA it also runs `test_cuda_downscale`, the byte-identity test, which skips without a GPU. Byte identity relies on `--fmad=false` for nvcc and `-ffp-contract=off` for GCC, both set by CMake, so that neither compiler fuses a multiply-add the MSVC-built references keep separate. Keep the x86-64 baseline: never add `-march=native` or `-mfma` (spec decision 14). The Linux counterpart of `test_plugin_delayload` is also in the suite:
+`ctest` runs the portable unit suite under GCC: the `make test` tests minus the macOS watcher, the Linux watcher's two seams (`test_linux_timeline_watch`, pure path derivation, also run on Windows CI; `test_linux_timeline_spawn`, the posix_spawn plumbing, Linux only), `test_platform_paths` with a non-ASCII Linux STMap path case, and `test_ndi_def_exports`, which tests the export-list parser behind both NDI stubs. With CUDA it also runs `test_cuda_downscale`, the byte-identity test, which skips without a GPU, and so always skips in the container (next section). Byte identity relies on `--fmad=false` for nvcc and `-ffp-contract=off` for GCC, both set by CMake, so that neither compiler fuses a multiply-add the MSVC-built references keep separate. Keep the x86-64 baseline: never add `-march=native` or `-mfma` (spec decision 14). The Linux counterpart of `test_plugin_delayload` is also in the suite:
 
-**`test_plugin_elf`** parses the built `.ofx` and asserts the ELF-hygiene rules of spec decision 6, then copies the `.ofx` and `libndi.so.6` alone into a temp directory, `dlopen`s it with `RTLD_NOW` and calls the entry points:
+**`test_plugin_elf`** parses the built `.ofx` and asserts the ELF-hygiene rules of spec decision 6, then copies the `.ofx` **alone** into a temp directory, `dlopen`s it with `RTLD_NOW` and calls the entry points:
 
 | Check | Why |
 | --- | --- |
-| `NEEDED` is `libndi.so.6` plus glibc pieces only (`libc`, `libm`, `libdl`, `libpthread`, `librt`, `ld-linux`) | Resolve loads its own libstdc++, zlib, … from `/opt/resolve/libs`; ours are linked statically (`-static-libstdc++ -static-libgcc`, `libz.a`, static cudart) |
+| `NEEDED` is glibc pieces only (`libc`, `libm`, `libdl`, `libpthread`, `librt`, `ld-linux`): no `libndi.so.6` | Resolve loads its own libstdc++, zlib, … from `/opt/resolve/libs`; ours are linked statically (`-static-libstdc++ -static-libgcc`, `libz.a`, static cudart). `libndi` is `dlopen`ed at runtime (next section) |
 | No `GLIBC_` symbol version above 2.28 | Rocky/RHEL 8 |
-| `RUNPATH` is exactly `$ORIGIN`, no `DT_RPATH` | the bundled `libndi.so.6` beside the `.ofx` resolves without `LD_LIBRARY_PATH` |
+| No `RUNPATH`, no `DT_RPATH` | nothing is resolved beside the plugin by the loader |
 | Only `OfxGetNumberOfPlugins` and `OfxGetPlugin` are exported | hidden visibility + [src/LinuxExports.map](src/LinuxExports.map); nothing statically linked can interpose on the host's copies |
-| `dlopen` succeeds and `OfxGetNumberOfPlugins() == 1`, plugin 0 is `LSVR.NDIOutput` | catches unresolved symbols; `-Wl,--no-undefined -Wl,-z,defs` catches most at link time |
+| `dlopen` succeeds with no `libndi.so.6` beside it, `OfxGetNumberOfPlugins() == 1`, plugin 0 is `LSVR.NDIOutput` | the plugin must load (and show up in Resolve) whatever state the NDI runtime is in; also catches unresolved symbols, which `-Wl,--no-undefined -Wl,-z,defs` catches at link time |
 
-It can be run by hand against any staged tree, e.g. `build/test_plugin_elf stage/NDIOutput.ofx.bundle/Contents/Linux-x86-64/NDIOutput.ofx` (the NDI library defaults to the `libndi.so.6` beside the `.ofx`). The binary links its C++ runtime statically, so it runs on any glibc ≥ 2.28 distro without a compiler.
+It can be run by hand against any staged tree, e.g. `build/test_plugin_elf stage/NDIOutput.ofx.bundle/Contents/Linux-x86-64/NDIOutput.ofx`. The binary links its C++ runtime statically, so it runs on any glibc ≥ 2.28 distro without a compiler.
+
+### The NDI runtime is loaded at runtime (`dlopen`), not linked
+
+`libndi.so.6` itself has `NEEDED libavahi-client.so.3` and `libavahi-common.so.3`. Linked normally, it would make the whole `.ofx` fail to load, and the plugin vanish from the Effects Library without a message, on any machine without the Avahi client libraries (spec decision 8, amended by #71). So the plugin links no NDI library. On the first NDI use, [src/LinuxNDIRuntime.h](src/LinuxNDIRuntime.h) finds the plugin's own path with `dladdr`, `dlopen`s `Contents/Linux-x86-64/libndi.so.6` beside it (`RTLD_NOW | RTLD_LOCAL`), falls back to a system-wide `libndi.so.6` by name, and takes the API table from `NDIlib_v5_load()` (the SDK's `Processing.NDI.DynamicLoad.h` pattern). Every NDI call goes through that table (`NDI_API(fn)` in the plugin, gated on `NDI_RUNTIME_DLOPEN`, which CMake defines for Linux only).
+
+If the load fails, the plugin still loads and passes frames through. The journal gets every path tried and its `dlerror`, and **Stream Status** gets one line:
+
+| Stream Status | Cause |
+| --- | --- |
+| `NDI off — Avahi client library missing (install libavahi-client3 / avahi-libs)` | `libndi.so.6` is there, but a `libavahi-*` it NEEDs isn't |
+| `NDI off — libndi.so.6 missing from the plugin bundle` | no `libndi.so.6` beside the plugin and none on the system |
+| `NDI off — libndi.so.6 is not an NDI 5+ runtime` | it has no `NDIlib_v5_load` |
+| `NDI off — libndi.so.6 returned no API (CI stub build?)` | the CI stub (every function returns 0) |
+| `NDI off — NDIlib_initialize() failed (unsupported CPU?)` | the runtime loaded but refused to start |
+
+`tests/test_linux_ndi_runtime.cpp` covers the path derivation and every row above with a fake loader, and runs on all platforms.
 
 ### The stub `libndi.so.6` (CI mode)
 
-Without the SDK, CMake generates `libndi.so.6` (SONAME `libndi.so.6`, so the plugin's `NEEDED` entry is identical to a real build) from the same export list as the Windows stub, [third_party/ndi/Processing.NDI.Lib.x64.def](third_party/ndi/Processing.NDI.Lib.x64.def), parsed by [cmake/NDIDefExports.cmake](cmake/NDIDefExports.cmake). It contains **no NDI code**: every function returns 0, so a stub-linked plugin that reaches Resolve sees `NDIlib_initialize()` fail and runs as a pass-through. Because Linux has no delay-load, the `.ofx` can't load without some `libndi.so.6` beside it, so stub builds stage the stub into the bundle. That keeps the CI load checks meaningful. A stub tree **loads but never streams**. Its artifacts are named `-STUB`, and the stub exports a marker symbol, `ndioutput_stub_libndi`, so packaging (#78) can refuse it (`nm -D libndi.so.6 | grep ndioutput_stub`).
+Without the SDK, CMake generates `libndi.so.6` (SONAME `libndi.so.6`) from the same export list as the Windows stub, [third_party/ndi/Processing.NDI.Lib.x64.def](third_party/ndi/Processing.NDI.Lib.x64.def), parsed by [cmake/NDIDefExports.cmake](cmake/NDIDefExports.cmake), and stages it beside the `.ofx` where the real runtime would go. It contains **no NDI code**: every function returns 0, so a stub bundle that reaches Resolve gets NULL from `NDIlib_v5_load()` and runs as a pass-through with `NDI off — libndi.so.6 returned no API (CI stub build?)`. A stub tree **loads but never streams**. Its artifacts are named `-STUB`, and the stub exports a marker symbol, `ndioutput_stub_libndi`, so packaging (#78) and `linux_remote.sh install` can refuse it (`nm -D libndi.so.6 | grep ndioutput_stub`).
 
-### Install layout (Tier 1 — ticket #73)
+### Install layout
 
 `cmake --install build --prefix stage` produces the spec bundle tree (decision 7):
 
@@ -324,29 +340,194 @@ stage/NDIOutput.ofx.bundle/Contents/Linux-x86-64/libndi.so.6        (+ the SDK's
 stage/NDIOutput.ofx.bundle/Contents/Resources/{ndi_timeline_watch.lua,ndi_timeline_watch.py,LSVR.NDIOutput.png}
 ```
 
-It installs under `/usr/OFX/Plugins/`. The install script, the plugin-cache location and the Tier 1–2 procedure come with #73/#78, after the host facts in ticket #71 are verified.
+It installs under `/usr/OFX/Plugins/` (end users: the tarball's `install.sh`, next sections). Resolve also scans `OFX_PLUGIN_PATH`.
+
+### Dev loop from the Mac: `scripts/linux_remote.sh` (Tiers 0–2)
+
+The Linux box (COMFYBOX; LEARNINGS.md → "Linux environment map") builds, installs and logs over SSH; a human only restarts Resolve and presses play there (spec user story 16).
+
+```bash
+scripts/linux_remote.sh sync          # rsync this worktree to ~/ndioutput-dev on the box (.git, build/, stage/ excluded)
+scripts/linux_remote.sh build         # Tier 0 on the box: Rocky 8 container, real SDK, ctest, then stage/
+scripts/linux_remote.sh install       # Tier 1: stage/ bundle -> /usr/OFX/Plugins (matt owns it: no sudo); refuses a stub
+scripts/linux_remote.sh logs          # journalctl -f -t NDIOutput on the box (extra args pass through, e.g. --since -10min)
+scripts/linux_remote.sh cache         # the plugin's entry in ~/.local/share/DaVinciResolve/configs/OFXPluginCacheV2.xml
+scripts/linux_remote.sh cache-reset   # delete that cache; refuses while Resolve runs (it rewrites the cache on exit)
+```
+
+- `build` runs in `nvidia/cuda:12.9.1-devel-rockylinux8` (the CI image) with `linux_build_deps.sh` committed once on the box as `ndioutput-build:rocky8`, the SDK mounted from `~/sdks/NDI SDK for Linux`. It never uses the Ubuntu toolchain: a host build picks up `GLIBC_2.38` symbols and fails `test_plugin_elf`. It builds the CUDA plugin (the default since #74); `build --cpu` builds the CPU-only one (`NDI_ENABLE_CUDA=OFF`, no CUDA rendering declared).
+- Overrides: `NDI_LINUX_HOST` (default `matt@100.80.25.1`), `NDI_LINUX_DIR`, `NDI_LINUX_SDK`, `NDI_LINUX_CACHE`. The three paths are on the box and may be absolute, `~/...` or relative; the last two both mean under the box's `$HOME`, for `sync` and the box-side steps alike. `tests/test_linux_remote.sh` (in `ctest` on Linux) checks the `cache-reset` guard, that path handling and the quoting of `logs` arguments locally.
+
+The box needs X on the **NVIDIA driver**. Its headless desktop runs a virtual 1080p monitor with a fake EDID (`/etc/X11/xorg.conf.d/10-nvidia-virtual.conf`). With X's dummy driver and software GL, Resolve's CUDA-GL interop fails as soon as the Color page opens, and Resolve reports it as GPU out of memory (LEARNINGS 2026-10-30).
+
+Tier 1–2 after `install`:
+
+1. At the box: quit Resolve fully and relaunch it (no OFX hot reload). A changed `.ofx` is rescanned automatically; if the plugin is missing from **Effects → OpenFX → LSVR**, quit Resolve and run `linux_remote.sh cache-reset`.
+2. `linux_remote.sh cache` should show `LSVR.NDIOutput` with `status="0"`.
+3. Add **VR.NDI Sender** to a clip on the Color page (Render Cache off) and press play.
+4. From the Mac: `./build/ndi_verify --source "COMFYBOX (VR.NDI Sender)" --duration 5`. Pass the **full** source name. Receiving from a second machine makes Avahi and the firewall part of the test (next section).
+
+### CUDA on Linux (#74)
+
+The plugin declares CUDA render + CUDA-stream support, the same contract as Windows: Resolve set to **CUDA** hands device buffers on its own stream, and the fused kernels downscale, warp and convert them before the readback. Everything is enqueued on the host's stream; the plugin never calls `cudaDeviceSynchronize` or `cudaDeviceReset`. `journalctl -t NDIOutput` shows `Render path: GPU-native (CUDA)` once, then a `GPU-native async: …` line per frame.
+
+**Byte identity on the GPU.** The Rocky container has no GPU (the box has no `nvidia-container-toolkit`), so `test_cuda_downscale` skips there. Run it with a native Ubuntu build, out of tree, together with `test_cuda_runtime_unavailable` (it hides the GPU from its own CUDA runtime with `CUDA_VISIBLE_DEVICES=-1`, so it is only meaningful where a GPU exists). Only these tests may come from the host toolchain; the plugin `.ofx` always comes from the container (glibc ceiling, above). Keep the build directory outside the synced checkout: `sync` mirrors with `--delete` and wipes anything it doesn't exclude (LEARNINGS 2026-11-01).
+
+```bash
+cd ~/ndioutput-<ticket>                    # after linux_remote.sh sync
+cmake -S . -B ../ndioutput-<ticket>-native -DCMAKE_BUILD_TYPE=Release -DNDI_ENABLE_CUDA=ON \
+      -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc -DNDI_SDK_PATH="$HOME/sdks/NDI SDK for Linux"
+cmake --build ../ndioutput-<ticket>-native --target test_cuda_downscale test_cuda_runtime_unavailable --parallel 8
+../ndioutput-<ticket>-native/test_cuda_downscale             # from the repo root: "All CUDA fast-path tests passed"
+../ndioutput-<ticket>-native/test_cuda_runtime_unavailable   # "All CUDA-runtime-unavailable tests passed"
+```
+
+**CPU fallbacks**, each with a Stream Status note ([src/LinuxGpuPath.h](src/LinuxGpuPath.h)) and one `Render path: …` log line when it starts. The note is the path the render actually took, recorded before the frame is sent:
+
+| Cause | Path | Stream Status ends with |
+|---|---|---|
+| Resolve's GPU processing set to OpenCL (or a non-NVIDIA GPU) | Resolve hands CPU frames | `CPU path: Resolve sends CPU frames (set GPU processing to CUDA)` |
+| The plugin's CUDA init fails while its runtime still works | device frames read back on Resolve's stream | `CPU path: CUDA init failed (see log)` (or `… CUDA not initialized`) |
+| **GPU Acceleration** or **Optimal Color Format** unticked | device frames read back | `CPU path: GPU Acceleration is off` / `… Optimal Color Format is off` |
+| The Output Color transform or the STMap doesn't reach the GPU, or the kernel refuses the frame | device frames read back (and warped on the CPU) | `CPU path: Output Color upload to the GPU failed (see log)` / `… STMap upload …` / `CPU path: the CUDA kernel refused this frame (see log)` |
+
+**No path at all:** if the plugin's own CUDA runtime can't reach the GPU while Resolve's can (a driver too old for the plugin's static CUDA 12.9 runtime), Resolve still hands CUDA frames that the plugin can neither copy nor read back. Then no frame is sent, Resolve gets a failed render, and Stream Status says so, latched once per process: `NDI off — the plugin's CUDA runtime can't use the GPU (<reason>): update the NVIDIA driver, or set Resolve's GPU processing to OpenCL`. `test_cuda_runtime_unavailable` simulates it.
+
+To simulate an init failure on a working box, launch Resolve with `NDI_OUTPUT_FORCE_CUDA_FAIL=1` in its environment (from a terminal on the box's desktop: `NDI_OUTPUT_FORCE_CUDA_FAIL=1 sg resolve /opt/resolve/bin/resolve`, the way the box launches it). The note then reads `CPU path: CUDA init failure forced (NDI_OUTPUT_FORCE_CUDA_FAIL)`. The switch is read on every CUDA init, so it applies to each instance. Windows has neither the notes nor the switch.
+
+**User-facing wording waits for 8K stereo.** The end-user texts still say Linux runs its CPU path: `LNX_GPU` in `scripts/publish_github_release.sh`, the README's Linux cell and its HTML comment, and `installer/linux/README.txt` ("runs its CPU path today"). They flip to GPU-native only after box round 2 verifies 8K stereo in real time (#74's remaining checklist), in that round's PR.
+
+### Release packaging: the tarball and `install.sh` (ticket #78)
+
+End users get `NDIOutput-<V>-linux-x86_64.tar.gz` from the GitHub release (spec decisions 21–22; no .deb/.rpm and no signing for v1). It unpacks to one folder:
+
+```
+NDIOutput-<V>-linux-x86_64/
+  NDIOutput.ofx.bundle/          the staged bundle (plugin, libndi.so.6, its licenses file, Resources)
+  install.sh  uninstall.sh       installer/linux/
+  README.txt                     installer/linux/README.txt: the end-user guide
+  LICENSE.txt  libndi_licenses.txt
+```
+
+**Build it on the Linux box** (Docker plus the Standard NDI SDK for Linux; release order and hand-off in [docs/RELEASING.md](docs/RELEASING.md) step 4a):
+
+```bash
+scripts/package_linux_release.sh            # on the box, in a release-only checkout
+```
+
+[scripts/package_linux_release.sh](scripts/package_linux_release.sh) checks `VERSION` against the source `#define`, deletes `build/` and `stage/`, builds fresh in the Rocky 8 container (`ndioutput-build:rocky8`, as `linux_remote.sh build` does, failing unless CMake says `NDI: using installed SDK`), runs `ctest` and stages. A release build always passes `-DNDI_ENABLE_CUDA=ON` and fails unless CMake reports the CUDA GPU-native pipeline, whatever CMake's Linux default is. `--cpu-only` builds with `-DNDI_ENABLE_CUDA=OFF` instead and names the tarball `NDIOutput-<V>-linux-x86_64-cpu-only.tar.gz`; `publish_github_release.sh` accepts either name (never both) and says CPU-only in the notes, so a CPU-only release is never silent. Then it packages, refusing:
+
+| Refusal | Override (never for a release) |
+| --- | --- |
+| a stub `libndi.so.6` (it exports `ndioutput_stub_libndi`; the check reads the staged file, since the plugin `dlopen`s it and doesn't `NEED` it) | `--allow-stub`, which names the tarball `…-STUB.tar.gz` (CI) |
+| uncommitted changes, in a git checkout (release mode deletes `build/` and `stage/` and must build committed source; a folder synced from the Mac has no `.git`, so RELEASING step 4a checks the Mac checkout instead) | `--force` (warns) |
+| an NDI runtime more than 30 days old (spec decision 11). The date comes from the stamp in the staged `libndi.so.6` (`NDI SDK LINUX 12:51:52 Apr 13 2026 6.3.2.0`), and the SDK is checked before the build too | `--allow-old-sdk` (warns) |
+| an SDK date it can't parse, or one after today (the check fails closed) | none |
+| a real runtime without its licenses file beside it | none |
+| a staged `.ofx` that `test_plugin_elf` rejects | none |
+
+It writes `dist/v<V>/NDIOutput-<V>-linux-x86_64.tar.gz` and `dist/v<V>/SHA256SUMS-Linux.txt` (not `SHA256SUMS.txt`, which is the macOS file in the same folder and release). `--stage DIR` packages an already-staged tree without building, which is how CI makes its `-STUB` tarball; `--sdk`, `--elf-checker` and `--out` override the defaults (`~/sdks/NDI SDK for Linux` or `NDI_SDK_PATH`, `build/test_plugin_elf`, `dist/v<V>`). [scripts/publish_github_release.sh](scripts/publish_github_release.sh) attaches both files when they're in `dist/v<V>/` on the Mac.
+
+**`install.sh`** (run as `sudo ./install.sh` from the unpacked folder; `uninstall.sh` runs `install.sh --uninstall`):
+
+- refuses without root, and refuses any argument but one `--uninstall`/`--help` (`uninstall.sh` passes none on, so `sudo ./uninstall.sh --help` only prints help);
+- creates missing `/usr/OFX` and `/usr/OFX/Plugins` with `install -d -m 755` (a root umask of 077 would otherwise hide them from Resolve);
+- copies the bundle beside `/usr/OFX/Plugins/NDIOutput.ofx.bundle`, then swaps: the old bundle is moved aside, the new one moved in, then the old one removed, or put back if the move fails (a failed copy never leaves half a bundle; a running Resolve keeps its mapped copy). Root-owned, world-readable, with only `.ofx`/`.so` executable. Re-running is safe; uninstalling twice is a no-op;
+- **warns** (never fails) when `libavahi-client.so.3`/`libavahi-common.so.3` are missing (it searches the Ubuntu and Rocky library directories, then `ldconfig -p`), when `avahi-daemon` isn't running (found by process name in `/proc`, which also works without systemd) or isn't installed, and when the bundle is a STUB;
+- prints an `NVIDIA driver:` line from `/proc/driver/nvidia/version` (information only), the Resolve-restart hint (plus "Resolve is running" when it is, found by argv[0] as in `linux_remote.sh`) and the cache-reset path in the invoking user's home (`SUDO_USER`).
+
+**Tests:** `tests/test_linux_installer.sh` drives both scripts against fake roots (the test-only `NDIOUTPUT_ROOT` stands in for `/`, `NDIOUTPUT_TEST_EUID` for the uid, and a fake `ldconfig` on `PATH` for the loader cache) and `tests/test_package_linux_release.sh` checks the packaging refusals on fake staged trees (`NDIOUTPUT_TODAY` pins the date); both run in `ctest` on Linux and by hand on the Mac. `tests/linux_installer_container_test.sh <tarball> --avahi-libs yes|no [--elf-checker PATH]` runs the real install/uninstall cycle as root inside a throwaway container; linux.yml runs it on `ubuntu:24.04` and `rockylinux:8`, each with and without the Avahi client libraries. It uses no `find` or `cmp`, because Rocky 8's base image has neither and `install.sh` mustn't need them.
+
+### Browse buttons on Linux
+
+The Browse buttons (STMap packed/left/right, Camera Clip or ILPD, Output Color LUT) run a file-picker helper, because Resolve draws no browse control on file-path string params and the plugin can't link a toolkit (Resolve's private Qt is the clash spec decision 6 avoids). [src/LinuxFileDialog.h](src/LinuxFileDialog.h) runs **`zenity --file-selection`**, falling back to **`kdialog --getopenfilename`**, starting at the field's file (its folder opens with it selected), else the last file picked, else `$HOME`. It passes a file, not a folder, because zenity 4.0.1 selects a folder passed to `--filename` inside its parent instead of opening it, trailing `/` or not (LEARNINGS, 2026-11-01). The dialog has an extension filter that matches both cases (`*.exr *.EXR`). zenity 4.0.1 (Ubuntu 24.04) adds the filter but doesn't select it: the filter menu reads "(None)" and lists every file until you pick the filter there. CMake defines `NDI_LINUX_FILE_DIALOG` on Linux, and the plugin aliases `native_open_file_dialog` to it like the macOS and Windows dialogs.
+
+- **Runtime requirement:** `zenity` (GNOME, and Ubuntu's default) or `kdialog` (KDE) on `PATH`. With neither, a Browse click changes nothing and Stream Status says which package to install. A Resolve with neither `DISPLAY` nor `WAYLAND_DISPLAY` gets a Stream Status message too: zenity exits 1 without a display, which would otherwise read as a cancel.
+- **Modal, without freezing Resolve:** the click returns when the helper exits, as the macOS and Windows dialogs do. Meanwhile [src/LinuxHostEvents.h](src/LinuxHostEvents.h) runs Resolve's own Qt event loop every 30 ms with `QCoreApplication::processEvents(ExcludeUserInputEvents)`, looked up with `dlsym(RTLD_DEFAULT)` and never linked (spec decision 18). Resolve repaints and answers GNOME's "not responding" ping, while clicks and keys wait for the dialog to close. Without the symbol, without a `QCoreApplication`, or off the main thread there's no pump and Resolve just waits (and GNOME greys it out, as the first Tier 2 run showed).
+- **Re-entrancy guards** ([src/LinuxBrowseGuard.h](src/LinuxBrowseGuard.h), `NDI_BROWSE_REENTRANT`, Linux only):
+  - If Resolve destroys the instance while its dialog is open, nothing is written back.
+  - Quitting Resolve, unloading the plugin, or Resolve exiting closes the helper (SIGTERM to its process group, then SIGKILL after 2 s), and the dialog returns as a cancel.
+  - One dialog at a time.
+  - A Browse click within 300 ms of the last dialog's action is ignored, so a second click made while the dialog was open doesn't pop a second dialog.
+- **Environment:** the helper inherits Resolve's environment minus `LD_LIBRARY_PATH`, `LD_PRELOAD` and Qt's plugin and QML paths, so a GTK or Qt helper never loads Resolve's libraries. If Resolve's locale isn't UTF-8 (e.g. `LANG=C`), the helper also gets `LC_ALL=C.UTF-8`, so kdialog doesn't mangle non-ASCII paths.
+- **Session types:** verified on X11 (the box, GNOME on Ubuntu 24.04, zenity 4.0.1). **Wayland is untested** (both helpers go through xdg-desktop-portal there), and so is kdialog.
+- **Tests:** `test_linux_file_dialog` (portable, so it runs in every CMake build) covers the argv, the output parsing, cancel, the fallback and the missing-helper message with an injected spawner. It also covers the event pump's symbol lookup and guards, the UTF-8 locale rule, and the re-entrancy guards (instance registry, gate, debounce on a faked clock). `test_linux_file_dialog_spawn` (Linux only) runs the real `posix_spawnp` code against fake `zenity`/`kdialog` scripts on `PATH`. That includes the idle hook's 30 ms cadence, aborting by SIGTERM and by SIGKILL, a close from another thread, and the real debounce. Neither opens a window.
+
+### Timeline (Auto) and Timeline Color = Auto (#75)
+
+The Linux counterpart of the macOS and Windows playhead watcher, with the same helper scripts and line protocol. [src/LinuxTimelineWatch.cpp](src/LinuxTimelineWatch.cpp) implements the `TimelineClipWatcher.h` API (a port of the macOS reader loop, not shared code). [src/LinuxTimelineWatch.h](src/LinuxTimelineWatch.h) is the discovery seam and [src/LinuxTimelineSpawn.h](src/LinuxTimelineSpawn.h) the spawn seam. `NDI_TIMELINE_WATCH` is defined on Linux.
+
+- **Primary helper:** `Contents/Resources/ndi_timeline_watch.lua` under Resolve's own `fuscript -q -l lua`. The plugin reads the host executable from `/proc/self/exe` (`/opt/resolve/bin/resolve`), takes the install root two levels up, and runs `<root>/libs/Fusion/fuscript`, so a relocated install works. If that has no fuscript, it tries the stock `/opt/resolve`. The fallback below picks its root separately: the host's root when `fusionscript.so` is there, otherwise the stock one. The helper scripts are found from the plugin's own path (`dladdr`): `Contents/Linux-x86-64/NDIOutput.ofx` → `Contents/Resources/`.
+- **Fallback:** `ndi_timeline_watch.py` under `/usr/bin/python3` (a real interpreter on Linux, still probed once with `--version`). The plugin sets `RESOLVE_SCRIPT_API=<root>/Developer/Scripting` and `RESOLVE_SCRIPT_LIB=<root>/libs/Fusion/fusionscript.so` for the child, puts `<root>/Developer/Scripting/Modules` first on `PYTHONPATH`, and drops `PYTHONHOME`, `LD_LIBRARY_PATH` and `LD_PRELOAD` (so the system python never loads Resolve's bundled libraries). The `--version` probe runs with that same environment. Verified standalone on the box with Ubuntu 24.04's python 3.12.
+- **Spawn hygiene:** the helper inherits only stdin/stdout/stderr (`/dev/null`, the pipe, `/dev/null`), with every descriptor from 3 up closed. glibc ≥ 2.34 does this with `posix_spawn_file_actions_addclosefrom_np`, looked up at run time because the Rocky 8 baseline lacks it; older glibc gets a close action per `/proc/self/fd` entry. The helper also starts with an empty signal mask and default dispositions, in a process group of its own. Shutdown signals the whole group (SIGTERM, then SIGKILL after 2 s), so a grandchild holding the pipe can't hang Resolve's quit (LEARNINGS 2026-11-01).
+- **Requirement:** Resolve's **Preferences → System → General → External scripting using: Local**, as on the other platforms. Without it the journal says `TimelineWatch: scriptapp('Resolve') returned nothing - is external scripting enabled?`, and Manual Path still works.
+- **Logs:** watcher lines go to the journal with the rest of `NDI_LOG`, prefixed `NDI Plugin: TimelineWatch:`. They name the chain that spawned and the playhead clip whenever it changes, and a dead helper's exit status (`helper exited (signal 9) — retrying in 30 s`). The helper respawns after 30 s.
+- **Finding the helper:** fuscript names its process `ScriptState` (and Resolve itself shows as `GUI Thread`), so `pgrep -x fuscript` and `pgrep -x resolve` find nothing. Use `pgrep -af 'libs/Fusion/fuscrip[t] -q -l lua'`, or `pgrep -P <resolve pid>` with the pid from `pgrep -f '^/opt/resolve/bin/resolv[e]'`. To check its descriptors, `ls -l /proc/<pid>/fd` should list 0–2 plus its own connection to Resolve's scripting port.
+- **Standalone check** (Resolve open, no install needed): `/opt/resolve/libs/Fusion/fuscript -q -l lua src/ndi_timeline_watch.lua` prints the playhead clip twice a second, or a `!` status line explaining why not, plus an `@color` line whenever the timeline's colour settings change.
+
+### Camera Metadata (BRAW) projection (ticket #77)
+
+The Linux counterpart of the macOS and Windows camera-metadata readers: the Linux branch of `src/BRAWImmersiveReader.cpp` reads the Apple Immersive calibration out of URSA Cine Immersive clips and feeds the same platform-neutral map generator (`src/BRAWLensMap.h`), so the projection matches the other platforms. CMake builds it as `braw_reader` (Linux branch) and defines `NDI_HAS_BRAW_READER` for everything that links it, which gates the plugin's call site.
+
+**Headers:** [third_party/braw/Linux/](third_party/braw/Linux/) holds Blackmagic's `LinuxCOM.h` (verbatim) and a `BlackmagicRawAPI.h` derived from the vendored macOS 5.1 header (CoreFoundation swapped for `LinuxCOM.h`, `CFStringRef` → `const char*`), both under Blackmagic's Boost-style license with notices intact. The README there records provenance and how to swap in the Linux SDK's own copies. Building needs **no Blackmagic install**.
+
+**How the BRAW runtime resolves:** nothing Blackmagic is linked or bundled (`test_plugin_elf`'s NEEDED allowlist enforces it). On the first Camera Metadata read (a parameter-edit path, never render) the plugin's own dispatch (`src/LinuxBRAWRuntime.h/.cpp`) `dlopen`s `libBlackmagicRawAPI.so` from the host exe's `../libs`. **Inside Resolve `/proc/self/exe` is `/opt/resolve/bin/resolve`, so this binds `/opt/resolve/libs/libBlackmagicRawAPI.so`, Resolve's own copy.** The fallback is a default-location Resolve (`/opt/resolve/libs`), for standalone processes such as the unit test. The first successful bind logs once, e.g. `NDI Plugin: BRAW runtime bound: /opt/resolve/libs/libBlackmagicRawAPI.so (already loaded by the host)` (`loaded by the plugin` when Resolve hadn't mapped it yet). A missing runtime soft-fails: passthrough, a Stream Status message, and the log names every path tried with its `dlerror`.
+
+**Testing:**
+- `test_linux_braw_runtime` (portable, every platform) covers the path derivation and the dispatch's failure handling.
+- `test_braw_reader` runs the soft-fail contract in the container and in CI, where there's no runtime, and passes there.
+- On the box, run it natively, outside the container, so it binds `/opt/resolve/libs`. Point `NDI_TEST_BRAW_CLIP` at an URSA Cine Immersive clip for the full chain, and optionally `NDI_TEST_BRAW_DUMP` at a path to write the raw calibration blob for diffing against `tests/fixtures/ursa_immersive_calibration.json`:
+
+```bash
+ssh matt@100.80.25.1 'cd ~/ndioutput-dev && NDI_TEST_BRAW_CLIP=/var/tmp/ndi-test-media/<clip>.braw ./build/test_braw_reader'
+```
 
 ### Logs on Linux
 
-`NDI_LOG` (and the CUDA module's log) goes to **syslog** with ident `NDIOutput` (spec decision 16). Follow it live, including over SSH:
+`NDI_LOG` (and the CUDA module's log) goes to **syslog**, tagged `NDIOutput` (spec decision 16). Follow it live, including over SSH:
 
 ```bash
-journalctl -f -t NDIOutput
+journalctl -f -t NDIOutput          # on the box; or scripts/linux_remote.sh logs from the Mac
 ```
 
+The plugin tags each line itself (an RFC 3164 datagram to `/dev/log`, [src/LinuxLog.h](src/LinuxLog.h)) and never calls `openlog()`. Resolve logs through `syslog()` as `resolve`, and glibc keeps one ident per process, so `openlog("NDIOutput")` re-tagged Resolve's own lines (LEARNINGS 2026-10-30).
+
 Set `NDI_OUTPUT_LOG_FILE` to a writable path in Resolve's environment and every line is appended there too, as on Windows.
+
+### Network: Avahi and the firewall
+
+NDI on Linux discovers and advertises through Avahi, so two things are needed (spec decision 10, measured in [docs/2026-10-30-linux-host-probes.md](docs/2026-10-30-linux-host-probes.md) §5):
+
+- **The Avahi client libraries** (`libavahi-client3` on Ubuntu/Debian, `avahi-libs` on Rocky/RHEL). `libndi.so.6` links them. Without them the plugin still loads and passes frames through, but Stream Status reads `NDI off — Avahi client library missing …`.
+- **A running `avahi-daemon`.** Without it the plugin loads, initialises NDI and sends, and `NDIlib_initialize`/`send_create` both succeed, but **the source is never discoverable**. A receiver that already has the address, or an NDI Discovery Server, can still connect. The plugin can't detect this case, so check `systemctl is-active avahi-daemon` when a source doesn't show up.
+- **Never stop `avahi-daemon` while Resolve runs.** Resolve's own control-panel discovery (its bundled Bonjour-compat `libdns_sd`) segfaults Resolve, plugin or not (LEARNINGS 2026-10-30). D-Bus also re-activates the daemon unless it's masked. To test without it, quit Resolve first, then `sudo systemctl mask --runtime avahi-daemon.service avahi-daemon.socket && sudo systemctl stop avahi-daemon.socket avahi-daemon.service`; restore with `unmask --runtime` + `start`.
+
+**Firewall:** allow mDNS (5353/udp) and NDI's ports (5959–5999, 6960–6999 and 7960–7999, tcp **and** udp) from the LAN **and from IPv6 link-local `fe80::/10`**. Avahi advertises the host's `fe80::` addresses and macOS receivers connect over them, so with IPv4-only rules the source appears but no video arrives (LEARNINGS 2026-10-30). With `ufw` (the Ubuntu box; Rocky uses `firewalld`, with the same ports):
+
+```bash
+for net in 192.168.1.0/24 fe80::/10; do          # your LAN subnet(s), plus IPv6 link-local
+  sudo ufw allow from "$net" to any port 5353 proto udp comment 'mDNS (NDI discovery)'
+  for ports in 5959:5999 6960:6999 7960:7999; do
+    sudo ufw allow from "$net" to any port "$ports" proto tcp comment 'NDI'
+    sudo ufw allow from "$net" to any port "$ports" proto udp comment 'NDI'
+  done
+done
+```
+
+Check that the network works without Resolve by running the SDK's sample sender on the box and `./build/ndi_verify --source "<HOST> (<name>)"` on another machine.
 
 ### CI
 
 [.github/workflows/linux.yml](.github/workflows/linux.yml) has the same triggers as `windows.yml` (pushes to `dev`, `master`, `feature/**`, PRs into `dev`, manual dispatch). The **build** job runs in `nvidia/cuda:12.9.1-devel-rockylinux8`:
 
 1. `scripts/linux_build_deps.sh`
-2. configure and build Release **including the CUDA translation units**
+2. configure with `-DNDI_ENABLE_CUDA=ON` (the default, passed explicitly) and build Release **including the CUDA translation units**
 3. `ctest`, including `test_plugin_elf`, which `dlopen`s the plugin inside Rocky 8
 4. stage the install, check the bundle layout, and re-run `test_plugin_elf` on the staged `.ofx`
 5. upload the tree as **`NDIOutput-linux-x86_64-STUB`** and the checker as `test_plugin_elf-linux-x86_64`
+6. package that tree with `package_linux_release.sh --stage stage --allow-stub` and upload the tarball as **`NDIOutput-linux-x86_64-STUB-tarball`** (the pipeline proof; the real tarball comes from the box)
 
-The **load-check-ubuntu** job then runs that checker against the artifact in `ubuntu:22.04`, so the Rocky-built binary is shown to load on the distro the tier tests use. CI has no GPU, no NDI SDK and no Resolve: kernel identity runs on the workstation (#74), and Tiers 1–2 stay human.
+The **load-check-ubuntu** job then runs that checker against the artifact in `ubuntu:22.04`, so the Rocky-built binary is shown to load on the distro the tier tests use. The **installer** job runs `tests/linux_installer_container_test.sh` on the `-STUB` tarball in `ubuntu:24.04` and `rockylinux:8`, each with and without the Avahi client libraries, including `test_plugin_elf` on the installed `.ofx`. CI has no GPU, no NDI SDK and no Resolve: it compiles the CUDA module, but kernel byte identity (`test_cuda_downscale`) runs natively on the box ("CUDA on Linux", above), and Tiers 1–2 stay human.
 
 Same rule as the other platforms: any Linux build change updates this section in the same PR.
 

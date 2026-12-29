@@ -76,9 +76,9 @@ static void ndiWinLog(const char* fmt, ...);
 #include "StreamResolution.h"
 #include "TimelineColor.h"
 #include "UYVYEncode.h"
-#include "TimelineClipWatcher.h"  // self-gates (defines NDI_TIMELINE_WATCH on macOS + Windows)
+#include "TimelineClipWatcher.h"  // self-gates (defines NDI_TIMELINE_WATCH on macOS, Windows + Linux)
 
-#include "BRAWImmersiveReader.h"  // self-gates (macOS + Windows, ticket #26)
+#include "BRAWImmersiveReader.h"  // self-gates (NDI_HAS_BRAW_READER: macOS, Windows, Linux #77)
 
 #ifdef __APPLE__
 #include "MacFileDialog.h"
@@ -87,6 +87,10 @@ static void ndiWinLog(const char* fmt, ...);
 
 #ifdef NDI_HAS_CUDA // defined by CMake when the CUDA module is in the build
 #include "CudaGPUAcceleration.h"
+#endif
+
+#ifdef NDI_GPU_PATH_STATUS // Linux CUDA plugin: Stream Status says why a render took the CPU path (#74)
+#include "LinuxGpuPath.h"
 #endif
 
 #ifdef _WIN32
@@ -102,6 +106,10 @@ static void ndiWinLog(const char* fmt, ...);
 #include "WinFileDialog.h"
 #endif
 
+#ifdef NDI_LINUX_FILE_DIALOG // defined by CMake on Linux (ticket #76)
+#include "LinuxFileDialog.h"
+#endif
+
 // Native browse-dialog seam (ticket #24): both desktop platforms pop a
 // native open dialog from the browse push-buttons, behind one contract
 // (UTF-8 in/out; cancel and every failure return false with the buffer
@@ -113,10 +121,36 @@ static void ndiWinLog(const char* fmt, ...);
 #elif defined(_WIN32)
 #define NDI_HAS_BROWSE_DIALOGS 1
 #define native_open_file_dialog win_open_file_dialog
+#elif defined(NDI_LINUX_FILE_DIALOG)
+// Linux (ticket #76): a zenity/kdialog helper process. It can also fail for
+// a reason the user can fix (neither helper installed), which
+// NDI_BROWSE_DIALOG_ERRORS surfaces in Stream Status.
+#define NDI_HAS_BROWSE_DIALOGS 1
+#define NDI_BROWSE_DIALOG_ERRORS 1
+// The dialog runs Resolve's event loop while it waits (LinuxHostEvents.h),
+// so the instance can be destroyed before it returns: instanceChanged
+// re-validates it (LinuxBrowseGuard.h).
+#define NDI_BROWSE_REENTRANT 1
+#define native_open_file_dialog linux_open_file_dialog
+#define native_take_file_dialog_error linux_take_file_dialog_error
 #endif
 
 // NDI SDK (Standard)
 #include <Processing.NDI.Lib.h>
+
+// NDI entry points. Linux dlopens the bundled runtime instead of linking it
+// (LinuxNDIRuntime.h, spec decision 8): every call goes through the API
+// table NDIlib_v5_load() returned, set once by ensureNDIRuntimeLoaded()
+// before NDIlib_initialize. Elsewhere NDI_API(fn) is the linked NDIlib_fn.
+// Atomic (release/acquire) so a thread that never took the init lock still
+// sees the table fully written; the acquire load is free on x86-64.
+#ifdef NDI_RUNTIME_DLOPEN
+#include "LinuxNDIRuntime.h"
+static std::atomic<const NDIlib_v5*> gNDI{nullptr};
+#define NDI_API(fn) (gNDI.load(std::memory_order_acquire)->fn)
+#else
+#define NDI_API(fn) NDIlib_##fn
+#endif
 
 #if defined __APPLE__ || defined __linux__ || defined __FreeBSD__
 #  define EXPORT __attribute__((visibility("default")))
@@ -668,7 +702,7 @@ static void brawAcquireLensPair(const std::string& path, int mapSize, bool apply
         kind = "ilpd";
         calType = "meiRives";
     } else {
-#if defined(__APPLE__) || defined(_WIN32)
+#ifdef NDI_HAS_BRAW_READER
         haveJson = ndi_brawreader::readImmersiveCalibration(path, &json, &kind, &calType, &error);
 #else
         error = "BRAW camera metadata is not available on this platform";
@@ -990,6 +1024,17 @@ struct NDIInstanceData {
     bool asyncSending;
     bool optimalFormat;
     std::unique_ptr<GPUContext> gpuContext;
+#ifdef NDI_GPU_PATH_STATUS
+    // Render path (#74, src/LinuxGpuPath.h). All three are atomic: the plugin
+    // is kOfxImageEffectRenderFullySafe, so the host may run renders of one
+    // instance concurrently (and thumbnails among them). gpuModule is written by the GPU init and
+    // shutdown; renderPathNote by each render, read by the pump worker's
+    // status composer (a string literal, so the pointer alone is the value);
+    // lastRenderOutcome makes a change of outcome log once (-1: none yet).
+    std::atomic<ndi_gpu_path::Module> gpuModule{ndi_gpu_path::Module::NotTried};
+    std::atomic<const char*> renderPathNote{""};
+    std::atomic<int> lastRenderOutcome{-1};
+#endif
     
     // Stream resolution (issue #5): divisor 1/2/4, read fresh each render
     int resolutionDivisor;
@@ -1111,6 +1156,35 @@ static bool ensureNDIRuntimeLoaded()
 }
 #endif // _WIN32
 
+#ifdef NDI_RUNTIME_DLOPEN
+// Why NDI is off, for Stream Status. A failed runtime load (or initialize)
+// can't succeed later in the same process, so it is latched exactly once
+// (OffLatch, LinuxNDIRuntime.h): the reason never changes after render
+// threads can see it. Without the latch every render retried and logged
+// three lines (273 in 30 s on the box, ticket #73).
+static ndi_linux_runtime::OffLatch gNDIOff;
+
+// dlopen the runtime beside the plugin (falling back to a system-wide one)
+// and take its API table. On failure NDI stays off for the process lifetime
+// and the plugin keeps working as a pass-through; the log gets every path
+// and dlerror, Stream Status one line. See LinuxNDIRuntime.h.
+static bool ensureNDIRuntimeLoaded()
+{
+    static const bool loaded = []() {
+        const ndi_linux_runtime::LoadResult r =
+            ndi_linux_runtime::loadBundledRuntime("libndi.so.6", "NDIlib_v5_load");
+        NDI_LOG_TEXT(ndi_linux_runtime::logText(r).c_str());
+        if (r.status != ndi_linux_runtime::LoadStatus::Loaded) {
+            gNDIOff.latch(ndi_linux_runtime::statusText(r));
+            return false;
+        }
+        gNDI.store(static_cast<const NDIlib_v5*>(r.table), std::memory_order_release);
+        return true;
+    }();
+    return loaded;
+}
+#endif // NDI_RUNTIME_DLOPEN
+
 // NDIlib_initialize is refcounted inside the SDK and safe to call once and
 // keep; see the hub comment for why NDIlib_destroy must never be called.
 static bool ensureNDILibInitialized()
@@ -1118,17 +1192,25 @@ static bool ensureNDILibInitialized()
     static std::mutex initMutex;
     static bool initialized = false;
     std::lock_guard<std::mutex> lock(initMutex);
+#ifdef NDI_RUNTIME_DLOPEN
+    if (gNDIOff.off()) {
+        return false; // latched: no second NDIlib_initialize, no log line
+    }
+#endif
     if (!initialized) {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(NDI_RUNTIME_DLOPEN)
         if (!ensureNDIRuntimeLoaded()) {
             return false;
         }
 #endif
-        initialized = NDIlib_initialize();
+        initialized = NDI_API(initialize)();
         if (initialized) {
             NDI_LOG("NDI library initialized (process-wide, kept for process lifetime)");
         } else {
             NDI_LOG("Failed to initialize NDI library");
+#ifdef NDI_RUNTIME_DLOPEN
+            gNDIOff.latch("NDI off — NDIlib_initialize() failed (unsupported CPU?)");
+#endif
         }
     }
     return initialized;
@@ -1155,7 +1237,7 @@ static bool hubEnsureSenderLocked(SenderHub* hub)
     desc.p_groups = nullptr;
     desc.clock_video = true;
     desc.clock_audio = false;
-    hub->sender = NDIlib_send_create(&desc);
+    hub->sender = NDI_API(send_create)(&desc);
     if (!hub->sender) {
         NDI_LOG_TEXT(("Failed to create NDI sender '" + hub->name +
                       "' — the name may already be advertised on this machine "
@@ -1172,7 +1254,7 @@ static bool hubEnsureSenderLocked(SenderHub* hub)
 static void hubFlushAsyncLocked(SenderHub* hub)
 {
     if (hub->asyncInFlight && hub->sender) {
-        NDIlib_send_send_video_async_v2(hub->sender, nullptr);
+        NDI_API(send_send_video_async_v2)(hub->sender, nullptr);
     }
     hub->asyncInFlight = false;
 }
@@ -1204,7 +1286,7 @@ static void hubRelease(SenderHub* hub)
         destroy = (--hub->refCount == 0);
         if (destroy && hub->sender) {
             hub->senderReady.store(false, std::memory_order_release);
-            NDIlib_send_destroy(hub->sender); // blocks until any in-flight send completes
+            NDI_API(send_destroy)(hub->sender); // blocks until any in-flight send completes
             hub->sender = nullptr;
             NDI_LOG_TEXT(("NDI sender destroyed: '" + hub->name + "'").c_str());
         }
@@ -1274,10 +1356,10 @@ static void hubSendFrameLocked(SenderHub* hub, NDIInstanceData* data,
     }
 
     if (allowAsync && data->asyncSending) {
-        NDIlib_send_send_video_async_v2(hub->sender, &frame);
+        NDI_API(send_send_video_async_v2)(hub->sender, &frame);
         hub->asyncInFlight = true;
     } else {
-        NDIlib_send_send_video_v2(hub->sender, &frame);
+        NDI_API(send_send_video_v2)(hub->sender, &frame);
         hub->asyncInFlight = false;
     }
     hub->lastSentWidth = meta.width;
@@ -1351,6 +1433,14 @@ static std::string hubComposeStatusLocked(SenderHub* hub, NDIInstanceData* data)
             status += ", " + data->colorStatus;
         }
     }
+#ifdef NDI_GPU_PATH_STATUS
+    // Why this render took the CPU path, if it did (#74).
+    const char* pathNote = data->renderPathNote.load(std::memory_order_relaxed);
+    if (pathNote[0] != '\0') {
+        status += ", ";
+        status += pathNote;
+    }
+#endif
     return status;
 }
 
@@ -1742,19 +1832,38 @@ static bool initializeGPUContext(NDIInstanceData* data)
     data->gpuContext->initialized = false;
 
 #ifdef NDI_GPU_NATIVE
-    // Metal on macOS, CUDA on Windows — same seam. Unavailable (e.g. a
-    // non-NVIDIA Windows machine) is not an error: the caller falls back to
+    // Metal on macOS, CUDA on Windows and Linux — same seam. Unavailable
+    // (e.g. a non-NVIDIA machine) is not an error: the caller falls back to
     // the CPU conversion path (spec decision 4's documented ceiling).
+#ifdef NDI_GPU_PATH_STATUS
+    // Simulated init failure, to test the fallback on a working box. Read on
+    // every init (each instance, each re-init), from Resolve's environment.
+    if (ndi_gpu_path::forcedFailure(std::getenv("NDI_OUTPUT_FORCE_CUDA_FAIL"))) {
+        data->gpuContext->nativeContext = nullptr;
+        data->gpuModule.store(ndi_gpu_path::Module::ForcedFailure);
+        NDI_LOG("NDI_OUTPUT_FORCE_CUDA_FAIL is set - skipping CUDA init, using the CPU path");
+        return false;
+    }
+#endif
     if (!nativeGpuAvailable()) {
         NDI_LOG(NDI_GPU_BACKEND_NAME " is not available on this system - using the CPU path");
+#ifdef NDI_GPU_PATH_STATUS
+        data->gpuModule.store(ndi_gpu_path::Module::NoDevice);
+#endif
         return false;
     }
 
     data->gpuContext->nativeContext = nativeGpuInit();
     if (!data->gpuContext->nativeContext) {
         NDI_LOG("Failed to initialize " NDI_GPU_BACKEND_NAME " GPU acceleration");
+#ifdef NDI_GPU_PATH_STATUS
+        data->gpuModule.store(ndi_gpu_path::Module::InitFailed);
+#endif
         return false;
     }
+#ifdef NDI_GPU_PATH_STATUS
+    data->gpuModule.store(ndi_gpu_path::Module::Ready);
+#endif
 
     NDI_LOG(NDI_GPU_BACKEND_NAME " GPU acceleration initialized successfully");
 
@@ -1781,6 +1890,9 @@ static void shutdownGPUContext(NDIInstanceData* data)
         nativeGpuShutdown(data->gpuContext->nativeContext);
         data->gpuContext->nativeContext = nullptr;
     }
+#endif
+#ifdef NDI_GPU_PATH_STATUS
+    data->gpuModule.store(ndi_gpu_path::Module::NotTried);
 #endif
 
     data->gpuContext->initialized = false;
@@ -1936,6 +2048,12 @@ static bool initializeNDI(NDIInstanceData* data)
     if (data->ndiInitialized) {
         return true;
     }
+#ifdef NDI_RUNTIME_DLOPEN
+    // Instance create and param changes land here too, not only renders.
+    if (gNDIOff.off()) {
+        return false;
+    }
+#endif
 
     NDI_LOG("Initializing NDI SDK...");
 
@@ -1956,7 +2074,7 @@ static bool initializeNDI(NDIInstanceData* data)
             metadataFrame.length = strlen(hwAccelMetadata);
             metadataFrame.timecode = NDIlib_send_timecode_synthesize;
             metadataFrame.p_data = const_cast<char*>(hwAccelMetadata);
-            NDIlib_send_send_metadata(data->hub->sender, &metadataFrame);
+            NDI_API(send_send_metadata)(data->hub->sender, &metadataFrame);
         }
     }
 
@@ -2127,15 +2245,63 @@ static void sendSDRFrame(NDIInstanceData* data, void* imageData, int width, int 
     hubSubmitFromRenderThread(data, s);
 }
 
+#ifdef NDI_RUNTIME_DLOPEN
+// No hub exists while NDI is off, so hubUpdateStatusLocked never runs: put
+// the latched reason in Stream Status from here.
+static void showNDIOffStatus(NDIInstanceData* data)
+{
+    if (!gNDIOff.off()) {
+        return; // a transient failure (no reason latched)
+    }
+    std::lock_guard<std::mutex> statusLock(data->statusMutex);
+    if (gNDIOff.reason() != data->statusParamValue) {
+        data->statusParamValue = gNDIOff.reason();
+        data->statusParamDirty = true;
+    }
+}
+#endif
+
+#ifdef NDI_GPU_PATH_STATUS
+// The plugin's own CUDA runtime can't use the GPU while Resolve hands it CUDA
+// frames (src/LinuxGpuPath.h): no output copy, no readback, no frame. A
+// runtime that failed to initialize stays failed, so the reason is latched
+// once per process (OffLatch, like gNDIOff) and later CUDA-frame renders
+// fail fast without touching CUDA or logging. CPU-frame renders still
+// stream; their submit recomposes Stream Status over this text.
+static ndi_linux_runtime::OffLatch gCudaOff;
+
+static void showCudaOffStatus(NDIInstanceData* data)
+{
+    if (!gCudaOff.off()) {
+        return;  // another render is mid-latch; its own call shows the reason
+    }
+    std::lock_guard<std::mutex> statusLock(data->statusMutex);
+    if (gCudaOff.reason() != data->statusParamValue) {
+        data->statusParamValue = gCudaOff.reason();
+        data->statusParamDirty = true;
+    }
+}
+#endif
+
 static bool ensureNDIReady(NDIInstanceData* data)
 {
     if (!data->enabled) {
         return false;
     }
     if (!data->ndiInitialized) {
+#ifdef NDI_RUNTIME_DLOPEN
+        // Latched off for this process: no retry, no per-frame log.
+        if (gNDIOff.off()) {
+            showNDIOffStatus(data);
+            return false;
+        }
+#endif
         NDI_LOG("NDI not initialized, attempting to initialize...");
         if (!initializeNDI(data)) {
             NDI_LOG("Failed to initialize NDI, skipping frame");
+#ifdef NDI_RUNTIME_DLOPEN
+            showNDIOffStatus(data);
+#endif
             return false;
         }
     }
@@ -2188,6 +2354,32 @@ static void flushStatusParam(NDIInstanceData* data)
         gParamHost->paramSetValue(data->stereoStatusParam, statusCopy.c_str());
     }
 }
+
+#ifdef NDI_GPU_PATH_STATUS
+// Record the path this render actually took (#74, src/LinuxGpuPath.h), for
+// Stream Status, and log a change of outcome once. Called where the render
+// commits to a path, BEFORE it submits the frame: the submit recomposes
+// Stream Status, which must already describe this frame.
+static void storeRenderPathNote(NDIInstanceData* data, ndi_gpu_path::Outcome outcome)
+{
+    if (!data->renderIsThumbnail) {  // a host may render thumbnails on another path; the stream's path is what counts
+        data->renderPathNote.store(ndi_gpu_path::statusNote(outcome), std::memory_order_relaxed);
+    }
+}
+
+static void noteRenderPath(NDIInstanceData* data, ndi_gpu_path::Outcome outcome)
+{
+    if (data->renderIsThumbnail) {
+        return;
+    }
+    storeRenderPathNote(data, outcome);
+    if (data->lastRenderOutcome.exchange(static_cast<int>(outcome)) != static_cast<int>(outcome)) {
+        NDI_LOG("Render path: %s",
+                outcome == ndi_gpu_path::Outcome::GpuNative ? "GPU-native (" NDI_GPU_BACKEND_NAME ")"
+                                                            : ndi_gpu_path::statusNote(outcome));
+    }
+}
+#endif
 
 // Frame arrived in CPU memory: apply the Resolution downscale (box filter) —
 // or, in Equirect mode, the STMap warp — before the conversion+send path.
@@ -2261,6 +2453,12 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
         NDI_LOG("GPU render: missing device buffer, skipping frame");
         return kOfxStatOK; // matches the CPU path's leniency for absent images
     }
+#ifdef NDI_GPU_PATH_STATUS
+    // The param as the render read it: a failed GPU init inside
+    // ensureNDIReady below clears data->gpuAcceleration, and that is a module
+    // failure, not the user switching the param off.
+    const bool gpuParam = data->gpuAcceleration;
+#endif
 
     // GPU Acceleration may have been enabled after NDI init skipped the context.
     if (data->gpuAcceleration && !data->gpuContext) {
@@ -2268,6 +2466,13 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
     }
     NativeGPUContextRef nativeContext =
         (data->gpuContext && data->gpuContext->initialized) ? data->gpuContext->nativeContext : nullptr;
+
+#ifdef NDI_GPU_PATH_STATUS
+    if (gCudaOff.off()) {
+        showCudaOffStatus(data);
+        return kOfxStatFailed;  // what the passthrough copy would return
+    }
+#endif
 
     // Host output first: the effect is a passthrough. No wait — the host
     // orders its downstream reads on the same queue (cf. the Resolve
@@ -2278,6 +2483,17 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
     data->timerBlitMs = msSince(blitT0);
     if (!blitOk) {
         NDI_LOG("GPU render: passthrough copy failed");
+#ifdef NDI_GPU_PATH_STATUS
+        // Ours or the moment's? Only a runtime that can't reach a device is
+        // latched; any other failure retries next frame.
+        const char* runtimeError = cuda_gpu_runtime_error();
+        if (ndi_gpu_path::classifyCopyFailure(runtimeError) == ndi_gpu_path::CopyFailure::RuntimeUnusable) {
+            if (gCudaOff.latch(ndi_gpu_path::cudaOffStatus(runtimeError))) {
+                NDI_LOG_TEXT(gCudaOff.reason().c_str());
+            }
+            showCudaOffStatus(data);
+        }
+#endif
         return kOfxStatFailed;
     }
 
@@ -2297,8 +2513,17 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
     const int rowFloats = srcRowBytes / static_cast<int>(sizeof(float));
 
     bool handledByFastPath = false;
-    if (data->gpuAcceleration && nativeContext &&
-        data->optimalFormat) {
+#ifdef NDI_GPU_PATH_STATUS
+    // The one gate (src/LinuxGpuPath.h); outcome then tracks what really
+    // happened and drives Stream Status.
+    ndi_gpu_path::Outcome outcome = ndi_gpu_path::fastPathGate(
+        gpuParam, data->optimalFormat, nativeContext != nullptr,
+        data->gpuModule.load());
+    const bool tryFastPath = (outcome == ndi_gpu_path::Outcome::GpuNative);
+#else
+    const bool tryFastPath = data->gpuAcceleration && nativeContext && data->optimalFormat;
+#endif
+    if (tryFastPath) {
         // Non-blocking fast path (v1.6.0): ENQUEUE the fused kernel and
         // return. No GPU wait here — that wait (plus the CPU-side NDI work
         // that followed it) was ~90ms of render-thread blocking per eye and
@@ -2334,6 +2559,16 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
             // stays INVALID and falls through to the readback + CPU warp, so
             // the stream keeps its corrected geometry (slowly) either way.
             void* mapBuffer = stmapNativeBufferForQueue(data->renderStmap, nativeContext, gpuQueue);
+#ifdef NDI_GPU_PATH_STATUS
+            if (!mapBuffer) {
+                outcome = ndi_gpu_path::Outcome::StmapUploadFailed;
+            } else {
+                // Before the submit: the pump worker recomposes Stream Status
+                // when this frame's kernel completes. Note only; the log
+                // line waits for the submit's verdict (below).
+                storeRenderPathNote(data, outcome);
+            }
+#endif
             if (mapBuffer) {
                 st = nativeGpuWarpSubmit(nativeContext, gpuQueue, srcBuffer,
                                          width, height, rowFloats,
@@ -2342,12 +2577,25 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
                                          pumpOnConvertDone, ctx);
             }
         } else if (colorOk) {
+#ifdef NDI_GPU_PATH_STATUS
+            storeRenderPathNote(data, outcome);  // before the submit, as above
+#endif
             st = nativeGpuDownscaleSubmit(nativeContext, gpuQueue, srcBuffer,
                                           width, height, rowFloats, divisor,
                                           outWidth, outHeight, color,
                                           pumpOnConvertDone, ctx);
         }
         data->timerConvMs = msSince(convT0);
+#ifdef NDI_GPU_PATH_STATUS
+        if (!colorOk) {
+            outcome = ndi_gpu_path::Outcome::ColorUploadFailed;
+        } else if (st == kNativeSubmitInvalid && outcome == ndi_gpu_path::Outcome::GpuNative) {
+            outcome = ndi_gpu_path::Outcome::SubmitInvalid;
+        }
+        if (outcome == ndi_gpu_path::Outcome::GpuNative) {
+            noteRenderPath(data, outcome);  // enqueued, or dropped on a full ring: logs a change once
+        }
+#endif
         if (st == kNativeSubmitOK) {
             handledByFastPath = true;
             NDI_LOG("GPU-native async: %dx%d device frame -> %dx%d UYVY enqueued (divisor %d, warp %d, color %d)",
@@ -2381,6 +2629,9 @@ static OfxStatus renderGPUFrame(NDIInstanceData* data, void* srcBuffer, void* ds
         if (readOk) {
             NDI_LOG("Device frame full readback -> CPU fallback path (%dx%d, gpu=%d)",
                     width, height, data->gpuAcceleration ? 1 : 0);
+#ifdef NDI_GPU_PATH_STATUS
+            noteRenderPath(data, outcome);  // before the send recomposes Stream Status
+#endif
             sendCPUFrameToNDI(data, data->readbackBuffer.data(), width, height, srcRowBytes);
         } else {
             NDI_LOG("Device frame readback failed — NDI frame skipped");
@@ -2401,6 +2652,9 @@ static OfxStatus onUnLoad(void)
 {
 #ifdef NDI_TIMELINE_WATCH
     ndi_timelinewatch::shutdown();
+#endif
+#ifdef NDI_BROWSE_REENTRANT
+    linux_close_file_dialog(); // a picker left open must not outlive the plugin
 #endif
     return kOfxStatOK;
 }
@@ -3013,6 +3267,9 @@ static OfxStatus createInstance(OfxImageEffectHandle effect, OfxPropertySetHandl
     // Auto camera-clip mode: visible to the playhead watcher from here on
     // (the walk holds the registry mutex, so destroyInstance can't race it).
     instanceRegistryAdd(myData);
+#ifdef NDI_BROWSE_REENTRANT
+    linux_browse_live_instances().add(myData);
+#endif
 
     // Initialize NDI if enabled
     if (myData->enabled) {
@@ -3051,6 +3308,9 @@ static OfxStatus destroyInstance(OfxImageEffectHandle effect)
     NDIInstanceData *myData = getInstanceData(effect);
     if (myData) {
         instanceRegistryRemove(myData);  // before delete: the watcher walk holds the same mutex
+#ifdef NDI_BROWSE_REENTRANT
+        linux_browse_live_instances().remove(myData); // a Browse waiting on it must not write back
+#endif
         shutdownNDI(myData);
         delete myData;
     }
@@ -3077,6 +3337,22 @@ static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHand
         // into the matching STMap field, then fall through — the reads below
         // pick the new value up and refreshSTMaps loads the map. Cancel (or
         // any dialog failure) changes nothing.
+#ifdef NDI_BROWSE_REENTRANT
+        // The Linux dialog runs Resolve's events while it waits, and they can
+        // destroy this instance (LinuxBrowseGuard.h): after each dialog,
+        // return without touching myData, the params or inArgs if it is gone.
+        const ndi_linuxdlg::LiveInstances::Token browseOwner = linux_browse_live_instances().token(myData);
+        // Restarts the replayed-click debounce when this action returns,
+        // i.e. after the picked file has been loaded below.
+        const BrowseActionScope browseActionScope;
+        auto browseOwnerGone = [&browseOwner] {
+            if (linux_browse_live_instances().isLive(browseOwner)) return false;
+            NDI_LOG_TEXT("Browse: the instance was destroyed while its file dialog was open; nothing written");
+            return true;
+        };
+#else
+        auto browseOwnerGone = [] { return false; };
+#endif
         if (strcmp(paramName, kParamSTMapPackedBrowse) == 0 ||
             strcmp(paramName, kParamSTMapLeftBrowse) == 0 ||
             strcmp(paramName, kParamSTMapRightBrowse) == 0) {
@@ -3087,10 +3363,12 @@ static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHand
             char* currentPath = nullptr;
             gParamHost->paramGetValue(pathParam, &currentPath);
             char picked[4096];
-            if (native_open_file_dialog(isPacked ? "Choose the packed side-by-side STMap EXR"
-                                    : isLeft  ? "Choose the left-eye STMap EXR"
-                                              : "Choose the right-eye STMap EXR",
-                                     "exr", currentPath, picked, sizeof(picked))) {
+            const bool pickedOk = native_open_file_dialog(isPacked ? "Choose the packed side-by-side STMap EXR"
+                                                          : isLeft  ? "Choose the left-eye STMap EXR"
+                                                                    : "Choose the right-eye STMap EXR",
+                                                          "exr", currentPath, picked, sizeof(picked));
+            if (browseOwnerGone()) return kOfxStatOK;
+            if (pickedOk) {
                 gParamHost->paramSetValue(pathParam, picked);
                 NDI_LOG_TEXT((std::string("STMap browse picked: '") + picked + "'").c_str());
             }
@@ -3099,8 +3377,10 @@ static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHand
             char* currentPath = nullptr;
             gParamHost->paramGetValue(myData->colorLutParam, &currentPath);
             char picked[4096];
-            if (native_open_file_dialog("Choose the 3D .cube LUT for the NDI stream", "cube", currentPath,
-                                        picked, sizeof(picked))) {
+            const bool pickedOk = native_open_file_dialog("Choose the 3D .cube LUT for the NDI stream", "cube",
+                                                          currentPath, picked, sizeof(picked));
+            if (browseOwnerGone()) return kOfxStatOK;
+            if (pickedOk) {
                 gParamHost->paramSetValue(myData->colorLutParam, picked);
                 NDI_LOG_TEXT((std::string("Output Color LUT browse picked: '") + picked + "'").c_str());
             }
@@ -3109,13 +3389,28 @@ static OfxStatus instanceChanged(OfxImageEffectHandle effect, OfxPropertySetHand
             char* currentPath = nullptr;
             gParamHost->paramGetValue(myData->brawClipParam, &currentPath);
             char picked[4096];
-            if (native_open_file_dialog("Choose any BRAW clip shot on the URSA Cine Immersive, "
-                                        "or an .ilpd lens calibration file",
-                                        "braw;ilpd", currentPath, picked, sizeof(picked))) {
+            const bool pickedOk = native_open_file_dialog("Choose any BRAW clip shot on the URSA Cine Immersive, "
+                                                          "or an .ilpd lens calibration file",
+                                                          "braw;ilpd", currentPath, picked, sizeof(picked));
+            if (browseOwnerGone()) return kOfxStatOK;
+            if (pickedOk) {
                 gParamHost->paramSetValue(myData->brawClipParam, picked);
                 NDI_LOG_TEXT((std::string("Camera clip browse picked: '") + picked + "'").c_str());
             }
         }
+#ifdef NDI_BROWSE_DIALOG_ERRORS
+        // A Browse that couldn't show a picker says why (e.g. the package to
+        // install). Written to the param directly, not through
+        // statusParamValue, so the next render's unchanged stream status
+        // doesn't overwrite it; the next real status change does.
+        const std::string browseError = native_take_file_dialog_error();
+        if (!browseError.empty()) {
+            NDI_LOG_TEXT(browseError.c_str());
+            if (myData->stereoStatusParam) {
+                gParamHost->paramSetValue(myData->stereoStatusParam, browseError.c_str());
+            }
+        }
+#endif
 #endif
 
         readInstanceParams(myData);
@@ -3382,6 +3677,7 @@ static OfxStatus render(OfxImageEffectHandle instance, OfxPropertySetHandle inAr
     }
 #endif
     if (gpuEnabled) {
+        // renderGPUFrame notes the path it takes (NDI_GPU_PATH_STATUS).
         OfxStatus gpuStatus = renderGPUFrame(myData, srcData, dstData, width, height,
                                              srcRowBytes, dstRowBytes, gpuQueue);
         gEffectHost->clipReleaseImage(sourceImg);
@@ -3400,6 +3696,9 @@ static OfxStatus render(OfxImageEffectHandle instance, OfxPropertySetHandle inAr
     }
 #endif
 
+#ifdef NDI_GPU_PATH_STATUS
+    noteRenderPath(myData, ndi_gpu_path::Outcome::HostCpuFrames);  // before the send below
+#endif
     if (srcData && dstData) {
         // Simple copy for float RGBA
         memcpy(dstData, srcData, height * dstRowBytes);
@@ -3460,11 +3759,12 @@ static OfxStatus describe(OfxImageEffectHandle effect)
     // supported — the host chooses per render via kOfxImageEffectPropMetalEnabled.
     gPropHost->propSetString(props, kOfxImageEffectPropMetalRenderSupported, 0, "true");
 #elif defined(NDI_HAS_CUDA)
-    // CUDA render + CUDA-stream support, Windows only (ticket #22, spec
-    // decision 4): accept frames as CUDA device buffers, with the host's
-    // stream handed per render via kOfxImageEffectPropCudaStream. CPU
-    // rendering stays supported — non-NVIDIA machines keep receiving CPU
-    // buffers and the existing CPU path.
+    // CUDA render + CUDA-stream support, on Windows (ticket #22, spec
+    // decision 4) and Linux (ticket #74, Linux spec decision 12): accept
+    // frames as CUDA device buffers, with the host's stream handed per
+    // render via kOfxImageEffectPropCudaStream. CPU rendering stays
+    // supported — non-NVIDIA machines, and Resolve set to OpenCL, keep
+    // receiving CPU buffers and the existing CPU path.
     gPropHost->propSetString(props, kOfxImageEffectPropCudaRenderSupported, 0, "true");
     gPropHost->propSetString(props, kOfxImageEffectPropCudaStreamSupported, 0, "true");
 #endif
